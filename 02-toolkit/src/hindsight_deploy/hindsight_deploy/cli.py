@@ -18,13 +18,16 @@ Usage:
     hindsight-deploy mcp-capabilities
     hindsight-deploy provision
 """
-__version__ = "0.2.0"
+# 包版本单一来源：pyproject.toml（经 __init__._resolve_version()）。
+# 不再在此处硬编码，避免与 pyproject 漂移（审计 7.2）。
 
 import json
+import os
 from pathlib import Path
 
 import typer
 
+from . import __version__
 from .app import get_compose_file, get_project_name, settings
 
 app = typer.Typer(help="Hindsight External Deployment & Operations Toolkit")
@@ -114,9 +117,15 @@ def check():
     # Compose file present and valid
     if compose_file.exists():
         typer.echo(f"  ✓ Compose file: {compose_file}")
-        r = compose_config_cmd(compose_file=compose_file, project_name=project_name)
-        typer.echo(f"  {'✓' if r.returncode == 0 else '✗'} Compose file syntax")
-        ok = ok and r.returncode == 0
+        try:
+            r = compose_config_cmd(compose_file=compose_file, project_name=project_name)
+            ok_here = r.returncode == 0
+        except FileNotFoundError as exc:
+            # fail closed: .env missing (compose env_file resolves literally)
+            typer.echo(f"  ✗ {exc}")
+            ok_here = False
+        typer.echo(f"  {'✓' if ok_here else '✗'} Compose file syntax")
+        ok = ok and ok_here
     else:
         typer.echo(f"  ✗ Compose file missing: {compose_file}")
         ok = False
@@ -211,6 +220,12 @@ def backup():
 
     backup_dir = settings.backup_dir / time.strftime("%Y%m%d-%H%M%S")
     backup_dir.mkdir(parents=True, exist_ok=True)
+    # 备份可能包含完整个人记忆/项目数据，目录与文件必须显式收紧权限，
+    # 不能依赖进程 umask（SEC-01）。
+    try:
+        os.chmod(backup_dir, 0o700)
+    except OSError:
+        pass
 
     client = _client()
     try:
@@ -240,7 +255,7 @@ def backup():
             "-U hindsight -h 127.0.0.1 -d hindsight -Fc",
         ]
 
-    with target.open("wb") as output:
+    with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
         r = subprocess.run(dump_cmd, stdout=output, stderr=subprocess.PIPE, timeout=600)
     if r.returncode != 0:
         target.unlink(missing_ok=True)
@@ -248,7 +263,12 @@ def backup():
         raise typer.Exit(1)
 
     digest = hashlib.sha256(target.read_bytes()).hexdigest()
-    (backup_dir / "hindsight.dump.sha256").write_text(f"{digest}  {target.name}\n")
+    sha_path = backup_dir / "hindsight.dump.sha256"
+    sha_path.write_text(f"{digest}  {target.name}\n", encoding="utf-8")
+    try:
+        os.chmod(sha_path, 0o600)
+    except OSError:
+        pass
 
     typer.echo(f"  ✓ 备份文件: {target}")
     typer.echo(f"  ✓ SHA-256: {digest}")
@@ -296,7 +316,10 @@ def validate(
         typer.echo(f"  ✗ Bank 访问失败: {exc}")
         ok = False
 
-    # Bank isolation: a bank must not answer with another bank's facts
+    # Bank isolation: read-only probe. A definitive answer requires writing a
+    # unique marker into A and confirming it is invisible to B, then cleaning
+    # it up — the API offers no per-id delete, so we do NOT write here and do
+    # NOT claim isolation (previously printed a fake '✓' regardless of result).
     try:
         banks = client.bank_ids()
         if len(banks) >= 2:
@@ -305,7 +328,10 @@ def validate(
             rb = client.recall(b, "verification probe marker")
             na = len(ra.get("results", []) or [])
             nb = len(rb.get("results", []) or [])
-            typer.echo(f"  {'✓' if True else '✗'} Bank 隔离检查: {a}={na} 条, {b}={nb} 条")
+            typer.echo(
+                f"  · Bank 隔离（只读探测）: {a}={na} 条, {b}={nb} 条 — "
+                f"未写入唯一标记，隔离未判定（需写标记探测）"
+            )
     except HindsightAPIError as exc:
         typer.echo(f"  ⚠ Bank 隔离检查跳过: {exc}")
 
@@ -408,9 +434,18 @@ def banks_permissions(
                 granted = True
                 detail = "readable"
             elif action == "write":
-                # Dry-run extraction performs the real write path without storing.
-                granted = client.bank_exists(bank_id)
-                detail = "writable (bank exists)" if granted else "bank missing"
+                # Honest semantics: bank_exists proves only that the write
+                # *path* is routable (the bank is registered), NOT that this
+                # client is authorized to write. A true authorization probe
+                # would write a marker and clean it up; the API offers no
+                # per-id delete, so we do not write here. Renamed in the
+                # message to avoid presenting a false grant (CLI-03).
+                exists = client.bank_exists(bank_id)
+                granted = exists
+                detail = (
+                    "write path available (bank registered) — NOT an authorization proof"
+                    if exists else "bank missing (write path unavailable)"
+                )
             else:
                 detail = "unknown action"
         except HindsightAPIError as exc:
@@ -457,27 +492,35 @@ def provision(
     seed: bool = typer.Option(True, help="导入初始模板 (idempotent)"),
     dry_run: bool = typer.Option(False, help="只报告将要做什么，不改动服务端"),
 ) -> None:
-    """按 manifest 创建/校验 Bank 并导入初始模板（幂等）。"""
-    from .memory.api_client import HindsightAPIError
-    from .memory.provisioner import load_manifest, provision as run_provision
+    """按 manifest 创建/校验 Bank 并导入初始模板（幂等）。
 
-    specs = load_manifest()
-    if not specs:
+    统一走 lifecycle（JSON Schema 校验 + 异步 Seed 状态跟踪 + Drift），
+    不再使用旧 provisioner 的简化状态模型（MEM-01/02）。
+    """
+    from .memory.api_client import HindsightAPIError
+    from .memory.lifecycle import ManifestError, load_manifests, provision as run_provision
+
+    try:
+        banks = load_manifests()
+    except ManifestError as exc:
+        typer.echo(f"✗ Manifest 校验失败: {exc}")
+        raise typer.Exit(1)
+    if not banks:
         typer.echo("✗ manifest 为空: 未找到 03-memory-bank/*/manifest.json")
         raise typer.Exit(1)
 
-    typer.echo(f"📋 Manifest 声明 {len(specs)} 个 Bank:")
-    for s in specs:
-        typer.echo(f"  - {s.bank_id} ({s.purpose})")
+    typer.echo(f"📋 Manifest 声明 {len(banks)} 个 Bank:")
+    for b in banks:
+        typer.echo(f"  - {b.bank_id} ({b.purpose})")
 
     if dry_run:
         typer.echo("\n--dry-run: 不做任何改动")
         try:
             client = _client()
             existing = set(client.bank_ids())
-            for s in specs:
-                action = "create" if s.bank_id not in existing else "keep"
-                typer.echo(f"  {action:6} {s.bank_id}")
+            for b in banks:
+                action = "create" if b.bank_id not in existing else "keep"
+                typer.echo(f"  {action:6} {b.bank_id}")
         except HindsightAPIError as exc:
             typer.echo(f"  ✗ 服务端不可达: {exc}")
             raise typer.Exit(1)
@@ -485,36 +528,46 @@ def provision(
 
     try:
         client = _client()
-        report = run_provision(client, specs, do_seed=seed, verbose=True)
+        report = run_provision(client, banks, do_seed=seed)
     except HindsightAPIError as exc:
         typer.echo(f"✗ Provisioning 失败: {exc}")
         raise typer.Exit(1)
 
+    data = report.to_dict()
+    summary = data["summary"]
     typer.echo("\n📊 Provision 报告:")
-    typer.echo(f"  创建: {report.created or '无'}")
-    typer.echo(f"  已存在: {report.existing or '无'}")
-    typer.echo(f"  已导入模板: {report.seeded or '无'}")
-    typer.echo(f"  跳过重复导入: {report.skipped_seeds or '无'}")
-    if report.failed:
-        typer.echo(f"  失败: {report.failed}")
-    typer.echo(f"  事实数: {report.fact_counts}")
-    if report.failed:
+    typer.echo(f"  创建: {summary['created'] or '无'}")
+    typer.echo(f"  已存在: {summary['existing'] or '无'}")
+    typer.echo(f"  已初始化: {summary['initialized'] or '无'}")
+    typer.echo(f"  已通过校验: {summary['verified'] or '无'}")
+    typer.echo(f"  漂移: {summary['drifted'] or '无'}")
+    typer.echo(f"  失败: {summary['failed'] or '无'}")
+    for row in data["banks"]:
+        if row.get("error"):
+            typer.echo(f"    ! {row['bank_id']}: {row['error']}")
+        if row.get("drift"):
+            typer.echo(f"    ~ {row['bank_id']} drift: {row['drift']}")
+    if summary["failed"]:
         raise typer.Exit(1)
 
 
 @app.command()
 def manifest():
-    """显示 manifest 内容。"""
-    from .memory.provisioner import load_manifest
+    """显示 manifest 内容（经 lifecycle JSON Schema 校验）。"""
+    from .memory.lifecycle import ManifestError, load_manifests
 
-    specs = load_manifest()
-    typer.echo(f"03-memory-bank manifest ({len(specs)} 个 Bank):")
-    for s in specs:
-        typer.echo(f"  - {s.bank_id}")
-        typer.echo(f"      purpose: {s.purpose}")
-        typer.echo(f"      mission: {s.mission}")
-        if s.template:
-            typer.echo(f"      template: {s.template}")
+    try:
+        banks = load_manifests()
+    except ManifestError as exc:
+        typer.echo(f"✗ Manifest 校验失败: {exc}")
+        raise typer.Exit(1)
+    typer.echo(f"03-memory-bank manifest ({len(banks)} 个 Bank):")
+    for b in banks:
+        typer.echo(f"  - {b.bank_id} (v{b.version})")
+        typer.echo(f"      purpose: {b.purpose}")
+        typer.echo(f"      mission: {b.mission}")
+        if b.template:
+            typer.echo(f"      template: {b.template}")
 
 
 if __name__ == "__main__":

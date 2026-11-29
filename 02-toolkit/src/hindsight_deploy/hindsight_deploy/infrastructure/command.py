@@ -49,14 +49,22 @@ def docker_compose_cmd(
     cwd: Optional[Path] = None,
     timeout: int = 300,
 ) -> subprocess.CompletedProcess:
-    """Execute a docker compose sub-command."""
+    """Execute a docker compose sub-command.
+
+    Fail closed when the compose file's ``env_file: [".env"]`` is missing:
+    Compose resolves that path literally, so pointing ``--env-file`` at
+    ``.env.example`` does NOT satisfy it — the command would fail anyway
+    (``env file .env not found``). We surface an actionable error instead of
+    silently pretending the example file suffices.
+    """
     args: List[str] = ["docker", "compose"]
     env_file = compose_file.parent / ".env"
-    example_file = compose_file.parent / ".env.example"
-    if env_file.is_file():
-        args.extend(["--env-file", str(env_file)])
-    elif example_file.is_file():
-        args.extend(["--env-file", str(example_file)])
+    if not env_file.is_file():
+        raise FileNotFoundError(
+            f"缺少 {env_file}：Compose 文件声明 env_file: [\".env\"]，而 .env.example 不能替代。"
+            f"请先 `cp {compose_file.parent / '.env.example'} {env_file}` 并填入真实值。"
+        )
+    args.extend(["--env-file", str(env_file)])
     args.extend([
         "-f",
         str(compose_file),
@@ -153,8 +161,11 @@ def ssh_cmd(
     if key_path is not None:
         ssh_args.extend(["-i", str(key_path)])
     ssh_args.extend(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+    # OpenSSH: everything after the destination is the command. There is no
+    # `-c` argument for the command itself (`-c` is the cipher spec); passing
+    # `host -c remote_cmd` previously made ssh treat remote_cmd as a cipher
+    # list and left no command to run.
     ssh_args.append(host)
-    ssh_args.append("-c")
     ssh_args.append(remote_cmd)
     return run_cmd(ssh_args, timeout=timeout, check=check)
 

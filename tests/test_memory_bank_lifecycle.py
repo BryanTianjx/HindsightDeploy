@@ -52,3 +52,35 @@ def test_drift_reports_missing_and_mission_difference():
     assert drift(api,banks)[0]["drift"][0]["field"]=="bank"
     api.create_bank(banks[0].bank_id,"wrong")
     assert drift(api,banks)[0]["drift"][0]["field"]=="mission"
+
+def test_retain_without_operation_id_is_unknown_not_stuck(tmp_path):
+    """MEM-04: API accepts the request but gives no operation_id -> the seed
+    must land in `unknown` (manual_review_required), not a `submitted` state
+    that seed_refresh can never resolve."""
+    class NoOpClient(FakeClient):
+        def retain(self,bid,content,context="general",tags=None,async_=False):
+            self.retain_calls+=1; self.memories.setdefault(bid,[]).append(content)
+            return {"status":"accepted"}  # no operation_id
+    api=NoOpClient(); state=tmp_path/"state.json"; banks=load_manifests(MANIFESTS)
+    report=provision(api,banks,state)
+    assert report.banks[0].seed=="manual_review_required"
+    entry=load_state(state)["seeds"]["example-project"]
+    sha=list(entry)[0]
+    assert entry[sha]["status"]=="unknown"
+
+def test_state_lock_serializes_writers(tmp_path):
+    """MEM-03/06: concurrent provisions must not interleave their seed state."""
+    import threading, time
+    from hindsight_deploy.memory.lifecycle import state_lock
+    state=tmp_path/"state.json"; active=[0]; peak=[0]; guard=threading.Lock()
+    def w():
+        with state_lock(state):
+            with guard:
+                active[0]+=1; peak[0]=max(peak[0],active[0])
+            time.sleep(0.05)
+            with guard:
+                active[0]-=1
+    ts=[threading.Thread(target=w) for _ in range(4)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    assert peak[0]==1, f"peak concurrent holders = {peak[0]} (want 1)"

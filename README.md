@@ -57,7 +57,7 @@ Compose 文件：`01-deploy/compose/production/hindsight.yaml`
 
 使用独立 PostgreSQL/pgvector 服务，数据库端口不发布到宿主机；API、Control Plane 和推理端口默认仅绑定 `127.0.0.1`。首次初始化数据库时会执行 `CREATE EXTENSION vector`；已有数据卷不会重新执行初始化脚本，升级或接入已有数据库前需确认已启用 pgvector。数据库密码建议使用 `openssl rand -hex 32` 生成，避免 URL 中保留字符导致连接字符串解析错误。上线前应固定经过验证的镜像 tag/digest，并配置备份、监控、资源限制和访问控制。
 
-llama.cpp sidecar 与 Basic 模式一样位于 `local-llm` Compose profile（`--profile local-llm` 启动），不是 `hindsight` 服务的启动硬依赖；默认 LLM provider 指向该 sidecar 的 OpenAI 兼容端点，使用远程 provider 时在 `.env` 中覆盖 `HINDSIGHT_API_LLM_PROVIDER` / `HINDSIGHT_API_LLM_BASE_URL` / `HINDSIGHT_API_LLM_MODEL`。`HINDSIGHT_API_WORKER_ID` 默认为 `hindsight-prod`，保证容器重建后 worker 身份稳定（上游官方部署建议）。
+llama.cpp sidecar 与 Basic 模式一样位于 `local-llm` Compose profile（`--profile local-llm` 启动），不是 `hindsight` 服务的启动硬依赖。**默认 LLM provider 指向远程 OpenAI 兼容端点**（`.env` 的 `HINDSIGHT_API_LLM_BASE_URL`，默认 `https://api.openai.com/v1`），不会误指向未启动的 sidecar；如需本地推理，必须同时 `--profile local-llm` 并在 `.env` 覆盖 `HINDSIGHT_API_LLM_BASE_URL=http://llama:8080/v1` 与 `HINDSIGHT_API_LLM_MODEL`（远程/本地互斥，见 `.env.example`）。`HINDSIGHT_API_WORKER_ID` 默认为 `hindsight-prod`，保证容器重建后 worker 身份稳定（上游官方部署建议）。
 
 ## 环境要求
 

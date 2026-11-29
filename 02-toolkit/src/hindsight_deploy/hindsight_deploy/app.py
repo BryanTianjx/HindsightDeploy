@@ -122,14 +122,26 @@ def load_env_file(env_path: Path) -> dict:
 
 
 def save_env_file(env_path: Path, env: dict) -> None:
-    """原子保存 .env 文件。"""
-    env_path.write_text("")
-    env_path.write_text("\n".join(f"{k}={v}" for k, v in sorted(env.items())) + "\n")
-    # 设置权限
+    """原子保存 .env 文件（写入临时文件后替换，避免截断窗口）。
+
+    权限按 settings.env_file_mode（八进制字符串，如 "0600"）解析；
+    解析失败时回退到 0o600，绝不使用进程 umask 决定机密文件权限。
+    """
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = env_path.with_name(env_path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(
+        "\n".join(f"{k}={v}" for k, v in sorted(env.items())) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp, env_path)
     try:
-        os.chmod(str(env_path), int(settings.env_file_mode.replace("0", "")))
-    except (ValueError, OSError):
-        pass
+        mode = int(settings.env_file_mode, 8)
+    except (ValueError, TypeError):
+        mode = 0o600
+    try:
+        os.chmod(str(env_path), mode)
+    except OSError:
+        os.chmod(str(env_path), 0o600)
 
 
 app = typer.Typer(help="Hindsight External Deployment & Operations Toolkit")

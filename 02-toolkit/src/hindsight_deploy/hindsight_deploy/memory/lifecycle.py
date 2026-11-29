@@ -1,10 +1,11 @@
 """Manifest schema validation and Hindsight External Bank lifecycle."""
 from __future__ import annotations
-import hashlib, json, os
+import fcntl, hashlib, json, os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from jsonschema import Draft202012Validator
 from .api_client import HindsightAPIError, HindsightClient
 
@@ -83,6 +84,24 @@ def save_state(data: dict, path: Path = STATE) -> None:
     try: os.chmod(path,0o600)
     except OSError: pass
 
+@contextmanager
+def state_lock(path: Path = STATE) -> Iterator[None]:
+    """Exclusive advisory lock so concurrent provisions do not interleave.
+
+    Holds an ``fcntl.flock`` on ``<state>.lock`` for the duration of the
+    block; the lock file itself is harmless and stays in place. Prevents two
+    processes from both deciding to create the same bank or re-seeding the
+    same template (MEM-03 / MEM-06).
+    """
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
 @dataclass
 class BankResult:
     bank_id: str
@@ -134,36 +153,47 @@ def drift(client: HindsightClient, banks: list[Bank]) -> list[dict]:
     return out
 
 def provision(client: HindsightClient, banks: list[Bank], state_path: Path = STATE, do_seed: bool = True) -> DeploymentReport:
-    state=load_state(state_path); seed_refresh(client,state); report=DeploymentReport(api_healthy=client.is_healthy())
-    for b in banks:
-        r=BankResult(b.bank_id); report.banks.append(r)
-        try:
-            try: current=client.get_bank(b.bank_id); r.creation="existing"
-            except HindsightAPIError as exc:
-                if exc.status_code!=404: raise
-                client.create_bank(b.bank_id,b.mission,{"skepticism":3,"literalism":3,"empathy":3}); current=client.get_bank(b.bank_id); r.creation="created"
-            if current.get("mission")!=b.mission: client.update_bank(b.bank_id,b.mission); r.initialization="updated"
-            else: r.initialization="matched"
-            if do_seed and b.seed_path:
-                content=b.seed_path.read_text(encoding="utf-8").strip()
-                if content:
-                    sha=digest(content.encode()); old=state.get("seeds",{}).get(b.bank_id,{}).get(sha,{})
-                    status=old.get("status")
-                    if status=="completed": r.seed="skipped"
-                    elif status=="submitted": r.seed="pending_confirmation"
-                    elif status in {"submitting","unknown"}: r.seed="manual_review_required"
-                    else:
-                        state.setdefault("seeds",{}).setdefault(b.bank_id,{})[sha]={"status":"submitting","updated_at":now(),"manifest_version":b.version}
-                        save_state(state,state_path)
-                        try: response=client.retain(b.bank_id,content,context=b.purpose,tags=b.tags,async_=True)
-                        except HindsightAPIError:
-                            state["seeds"][b.bank_id][sha]["status"]="unknown"; save_state(state,state_path); raise
-                        state["seeds"][b.bank_id][sha].update({"status":"submitted","operation_id":response.get("operation_id") if isinstance(response,dict) else None,"accepted_response":response,"updated_at":now()})
-                        save_state(state,state_path); r.seed="submitted"
-            r.fact_count=client.count_memories(b.bank_id); r.verification="passed"
-            revisions=state.get("seeds",{}).get(b.bank_id,{})
-        except (HindsightAPIError,OSError,ManifestError) as exc:
-            r.error=str(exc); r.verification="failed"
-        if r.seed=="not_requested" and do_seed and b.seed_path is None: r.seed="disabled"
-    save_state(state,state_path)
-    return report
+    with state_lock(state_path):
+        state=load_state(state_path); seed_refresh(client,state); report=DeploymentReport(api_healthy=client.is_healthy())
+        for b in banks:
+            r=BankResult(b.bank_id); report.banks.append(r)
+            try:
+                try: current=client.get_bank(b.bank_id); r.creation="existing"
+                except HindsightAPIError as exc:
+                    if exc.status_code!=404: raise
+                    client.create_bank(b.bank_id,b.mission,{"skepticism":3,"literalism":3,"empathy":3}); current=client.get_bank(b.bank_id); r.creation="created"
+                if current.get("mission")!=b.mission: client.update_bank(b.bank_id,b.mission); r.initialization="updated"
+                else: r.initialization="matched"
+                if do_seed and b.seed_path:
+                    content=b.seed_path.read_text(encoding="utf-8").strip()
+                    if content:
+                        sha=digest(content.encode()); old=state.get("seeds",{}).get(b.bank_id,{}).get(sha,{})
+                        status=old.get("status")
+                        if status=="completed": r.seed="skipped"
+                        elif status=="submitted": r.seed="pending_confirmation"
+                        elif status in {"submitting","unknown"}: r.seed="manual_review_required"
+                        else:
+                            state.setdefault("seeds",{}).setdefault(b.bank_id,{})[sha]={"status":"submitting","updated_at":now(),"manifest_version":b.version}
+                            save_state(state,state_path)
+                            try: response=client.retain(b.bank_id,content,context=b.purpose,tags=b.tags,async_=True)
+                            except HindsightAPIError:
+                                state["seeds"][b.bank_id][sha]["status"]="unknown"; save_state(state,state_path); raise
+                            op_id=response.get("operation_id") if isinstance(response,dict) else None
+                            if op_id:
+                                state["seeds"][b.bank_id][sha].update({"status":"submitted","operation_id":op_id,"accepted_response":response,"updated_at":now()})
+                                r.seed="submitted"
+                            else:
+                                # API accepted the request but gave no operation id: we
+                                # cannot track it to completion, so mark it unknown and
+                                # surface it for manual review rather than pretending it
+                                # is tracked (MEM-04).
+                                state["seeds"][b.bank_id][sha].update({"status":"unknown","accepted_response":response,"updated_at":now()})
+                                r.seed="manual_review_required"
+                            save_state(state,state_path)
+                r.fact_count=client.count_memories(b.bank_id); r.verification="passed"
+                revisions=state.get("seeds",{}).get(b.bank_id,{})
+            except (HindsightAPIError,OSError,ManifestError) as exc:
+                r.error=str(exc); r.verification="failed"
+            if r.seed=="not_requested" and do_seed and b.seed_path is None: r.seed="disabled"
+        save_state(state,state_path)
+        return report
