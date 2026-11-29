@@ -1,0 +1,105 @@
+name: hindsight
+
+# Basic single-host deployment using Hindsight embedded PostgreSQL (pg0).
+# The default LLM provider is remote; this is NOT a fully offline setup.
+# The llama.cpp sidecar is optional and is not selected as provider automatically.
+services:
+  llama:
+    profiles: ["local-llm"]
+    image: ghcr.io/ggml-org/llama.cpp:${LLAMA_CPP_IMAGE_TAG:-server}
+    container_name: hindsight-llama
+    restart: unless-stopped
+    networks: [hindsight-net]
+    environment:
+      LLAMA_ARG_HOST: 0.0.0.0
+      LLAMA_ARG_PORT: "8080"
+      LLAMA_ARG_HF_REPO: ${LLAMA_ARG_HF_REPO:-bartowski/google_gemma-4-E2B-it-GGUF}
+      LLAMA_ARG_HF_FILE: ${LLAMA_ARG_HF_FILE:-google_gemma-4-E2B-it-Q4_K_M.gguf}
+      LLAMA_ARG_CTX_SIZE: "${LLAMA_ARG_CTX_SIZE:-32768}"
+      LLAMA_ARG_PARALLEL: "${LLAMA_ARG_PARALLEL:-4}"
+      LLAMA_ARG_SLOT_TIMEOUT: "${LLAMA_ARG_SLOT_TIMEOUT:-600}"
+    volumes:
+      - llama_models:/root/.cache/huggingface
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+
+  hindsight:
+    # Digest pinning: HINDSIGHT_IMAGE may carry an immutable
+    # `repo@sha256:...` reference, which wins over the tag and makes the
+    # deployed image exactly reproducible (a mutable tag cannot shift under
+    # you). deploy.sh resolves and exports it; tag-only deployments remain
+    # supported for local/dev use. A tag is REQUIRED when no digest is given:
+    # there is no `latest` fallback, so a deployment can never silently
+    # track an unreviewed image (DEP-02).
+    image: ${HINDSIGHT_IMAGE:-ghcr.io/vectorize-io/hindsight:${HINDSIGHT_IMAGE_TAG:?set HINDSIGHT_IMAGE_TAG in .env}}
+    container_name: hindsight-app
+    restart: unless-stopped
+    # Official guidance: allow >60s for the worker to hand tasks back on shutdown.
+    stop_grace_period: 75s
+    shm_size: "1g"
+    networks: [hindsight-net]
+    ports:
+      - "127.0.0.1:8888:8888"
+      - "127.0.0.1:9999:9999"
+    # Pass .env through to the container: multi-LLM chain members
+    # (HINDSIGHT_API_LLM_<n>_*) and strategy must be contiguous from 1,
+    # so passthrough — not explicit defaulted mappings — is the safe way.
+    env_file: [".env"]
+    environment:
+      HINDSIGHT_API_WORKER_ID: ${HINDSIGHT_API_WORKER_ID:-hindsight-app}
+      # Control Plane (Web UI) access key. When set, the UI requires this key
+      # at /login. Keep it unset only for a strictly loopback-only deployment.
+      HINDSIGHT_CP_ACCESS_KEY: ${HINDSIGHT_CP_ACCESS_KEY:-}
+      HINDSIGHT_API_LLM_PROVIDER: ${HINDSIGHT_API_LLM_PROVIDER:-groq}
+      HINDSIGHT_API_LLM_BASE_URL: ${HINDSIGHT_API_LLM_BASE_URL:-https://api.groq.com/openai/v1}
+      HINDSIGHT_API_LLM_API_KEY: ${HINDSIGHT_API_LLM_API_KEY:?Set HINDSIGHT_API_LLM_API_KEY in .env}
+      HINDSIGHT_API_LLM_MODEL: ${HINDSIGHT_API_LLM_MODEL:-}
+      HINDSIGHT_API_LLM_TIMEOUT: "${HINDSIGHT_API_LLM_TIMEOUT:-900}"
+      HINDSIGHT_API_RETAIN_LLM_TIMEOUT: "${HINDSIGHT_API_RETAIN_LLM_TIMEOUT:-900}"
+      HINDSIGHT_API_REFLECT_LLM_TIMEOUT: "${HINDSIGHT_API_REFLECT_LLM_TIMEOUT:-900}"
+      HINDSIGHT_API_LLM_CONNECT_TIMEOUT: "${HINDSIGHT_API_LLM_CONNECT_TIMEOUT:-60}"
+      HINDSIGHT_API_LLM_DEBUG_DUMP_4XX: "false"
+      HINDSIGHT_API_EMBEDDINGS_PROVIDER: ${HINDSIGHT_API_EMBEDDINGS_PROVIDER:-onnx}
+      HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_ID: ${HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_ID:-intfloat/multilingual-e5-small}
+      HINDSIGHT_API_EMBEDDINGS_ONNX_DIMENSIONS: "${HINDSIGHT_API_EMBEDDINGS_ONNX_DIMENSIONS:-384}"
+      HINDSIGHT_API_EMBEDDINGS_ONNX_POOLING: ${HINDSIGHT_API_EMBEDDINGS_ONNX_POOLING:-mean}
+      HINDSIGHT_API_EMBEDDINGS_ONNX_NORMALIZE: "${HINDSIGHT_API_EMBEDDINGS_ONNX_NORMALIZE:-true}"
+      HINDSIGHT_API_EMBEDDINGS_ONNX_QUERY_PREFIX: "${HINDSIGHT_API_EMBEDDINGS_ONNX_QUERY_PREFIX:-query: }"
+      HINDSIGHT_API_EMBEDDINGS_ONNX_PASSAGE_PREFIX: "${HINDSIGHT_API_EMBEDDINGS_ONNX_PASSAGE_PREFIX:-passage: }"
+      HINDSIGHT_API_EMBEDDINGS_ONNX_BATCH_SIZE: "${HINDSIGHT_API_EMBEDDINGS_ONNX_BATCH_SIZE:-32}"
+      HINDSIGHT_API_EMBEDDINGS_ONNX_CPU_MEM_ARENA: "${HINDSIGHT_API_EMBEDDINGS_ONNX_CPU_MEM_ARENA:-false}"
+      HINDSIGHT_API_EMBEDDINGS_ONNX_DEVICE: ${HINDSIGHT_API_EMBEDDINGS_ONNX_DEVICE:-cpu}
+      HF_HUB_DOWNLOAD_TIMEOUT: "${HF_HUB_DOWNLOAD_TIMEOUT:-600}"
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
+    volumes:
+      - pg_data:/home/hindsight/.pg0
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8888/health',timeout=5).status==200 else 1)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    # Resource limits: bound memory/CPU so a runaway ingest or a large
+    # consolidation cannot exhaust the host (DEP-05). Tune in .env.
+    deploy:
+      resources:
+        limits:
+          cpus: "${HINDSIGHT_CPUS_LIMIT:-4}"
+          memory: "${HINDSIGHT_MEMORY_LIMIT:-8G}"
+        reservations:
+          cpus: "${HINDSIGHT_CPUS_RESERVE:-1}"
+          memory: "${HINDSIGHT_MEMORY_RESERVE:-2G}"
+
+volumes:
+  llama_models:
+  pg_data:
+
+networks:
+  hindsight-net:
+    driver: bridge

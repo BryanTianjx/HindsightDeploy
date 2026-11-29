@@ -1,10 +1,12 @@
 import json
 from pathlib import Path
 import pytest
-from hindsight_deploy.memory.lifecycle import ManifestError, drift, load_manifests, load_state, provision
+from hindsight_deploy.memory.lifecycle import (
+    ManifestError, STATE_VERSION, drift, load_manifests, load_state, provision, save_state,
+)
 
 ROOT=Path(__file__).resolve().parents[1]
-MANIFESTS=ROOT/"03-memory-bank"
+MANIFESTS=ROOT/"memory-bank"
 
 class FakeClient:
     def __init__(self): self.banks={}; self.memories={}; self.retain_calls=0
@@ -45,7 +47,7 @@ def test_provision_is_idempotent_per_seed_revision(tmp_path):
     assert second.banks[0].creation=="existing"
     assert second.banks[0].seed=="skipped"
     assert api.retain_calls==1
-    assert load_state(state)["version"]==1
+    assert load_state(state)["version"]==STATE_VERSION
 
 def test_drift_reports_missing_and_mission_difference():
     api=FakeClient(); banks=load_manifests(MANIFESTS)
@@ -84,3 +86,30 @@ def test_state_lock_serializes_writers(tmp_path):
     for t in ts: t.start()
     for t in ts: t.join()
     assert peak[0]==1, f"peak concurrent holders = {peak[0]} (want 1)"
+
+def test_v1_state_is_migrated_without_losing_history(tmp_path):
+    """MEM-05: a v1 state file migrates to the current version and the old
+    flat seed entry is preserved under its digest key."""
+    state=tmp_path/"state.json"
+    state.write_text(json.dumps({
+        "version": 1,
+        "seeds": {"example-project": {
+            "template_sha256": "abc123",
+            "seeded_at": "2026-01-01T00:00:00+0000",
+            "seeded_facts": 1,
+        }},
+    }))
+    migrated = load_state(state)
+    assert migrated["version"] == STATE_VERSION
+    entry = migrated["seeds"]["example-project"]["abc123"]
+    assert entry["template_sha256"] == "abc123"
+    assert entry["seeded_facts"] == 1
+
+def test_drift_reports_manifest_field_boundary():
+    """MEM-07: the drift report must state which fields the server manages
+    and which are local-only governance metadata."""
+    api=FakeClient(); banks=load_manifests(MANIFESTS)
+    row = drift(api, banks)[0]
+    assert "mission" in row["server_managed_fields"]
+    assert "ownership" in row["unmanaged_manifest_fields"]
+    assert "recording_policy" in row["unmanaged_manifest_fields"]

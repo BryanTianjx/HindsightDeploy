@@ -1,0 +1,130 @@
+name: hindsight-prod
+
+# Production-oriented example. PostgreSQL is internal to the Compose network.
+# API and inference ports bind to loopback. Pin and test image versions before use.
+services:
+  db:
+    image: pgvector/pgvector:${POSTGRES_IMAGE_TAG:-pg18}
+    container_name: hindsight-db
+    restart: unless-stopped
+    networks: [hindsight-net]
+    environment:
+      POSTGRES_USER: hindsight
+      POSTGRES_PASSWORD: ${HINDSIGHT_DB_PASSWORD:?Set HINDSIGHT_DB_PASSWORD in .env}
+      POSTGRES_DB: hindsight
+    volumes:
+      - pg_data:/var/lib/postgresql/18/docker
+      - ./init/001-enable-vector.sql:/docker-entrypoint-initdb.d/001-enable-vector.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hindsight -d hindsight"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    # Resource limits for the database (DEP-05).
+    deploy:
+      resources:
+        limits:
+          cpus: "${POSTGRES_CPUS_LIMIT:-2}"
+          memory: "${POSTGRES_MEMORY_LIMIT:-4G}"
+        reservations:
+          cpus: "${POSTGRES_CPUS_RESERVE:-0.5}"
+          memory: "${POSTGRES_MEMORY_RESERVE:-1G}"
+
+  llama:
+    image: ghcr.io/ggml-org/llama.cpp:${LLAMA_CPP_IMAGE_TAG:-server}
+    container_name: hindsight-prod-llama
+    restart: unless-stopped
+    # Optional sidecar: start with `--profile local-llm` when using local
+    # inference. Omit the profile for a remote OpenAI-compatible LLM provider
+    # (override HINDSIGHT_API_LLM_PROVIDER / BASE_URL / MODEL in .env).
+    profiles: ["local-llm"]
+    networks: [hindsight-net]
+    environment:
+      LLAMA_ARG_HOST: 0.0.0.0
+      LLAMA_ARG_PORT: "8080"
+      LLAMA_ARG_HF_REPO: ${LLAMA_ARG_HF_REPO:-bartowski/google_gemma-4-E2B-it-GGUF}
+      LLAMA_ARG_HF_FILE: ${LLAMA_ARG_HF_FILE:-google_gemma-4-E2B-it-Q4_K_M.gguf}
+      LLAMA_ARG_CTX_SIZE: "${LLAMA_ARG_CTX_SIZE:-32768}"
+      LLAMA_ARG_PARALLEL: "${LLAMA_ARG_PARALLEL:-4}"
+      LLAMA_ARG_SLOT_TIMEOUT: "${LLAMA_ARG_SLOT_TIMEOUT:-600}"
+    volumes:
+      - llama_models:/root/.cache/huggingface
+    ports:
+      - "127.0.0.1:8081:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+
+  hindsight:
+    # Digest pinning: HINDSIGHT_IMAGE may carry an immutable
+    # `repo@sha256:...` reference, which wins over the tag and makes the
+    # deployed image exactly reproducible (a mutable tag cannot shift under
+    # you). deploy.sh resolves and exports it; tag-only deployments remain
+    # supported for local/dev use. A tag is REQUIRED when no digest is given:
+    # there is no `latest` fallback, so a deployment can never silently
+    # track an unreviewed image (DEP-02).
+    image: ${HINDSIGHT_IMAGE:-ghcr.io/vectorize-io/hindsight:${HINDSIGHT_IMAGE_TAG:?set HINDSIGHT_IMAGE_TAG in .env}}
+    container_name: hindsight-prod-app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    # Official guidance: allow >60s for the worker to hand tasks back on shutdown.
+    stop_grace_period: 75s
+    shm_size: "1g"
+    networks: [hindsight-net]
+    ports:
+      - "127.0.0.1:8889:8888"
+      - "127.0.0.1:9998:9999"
+    # Pass .env through to the container: multi-LLM chain members
+    # (HINDSIGHT_API_LLM_<n>_*) and strategy must be contiguous from 1,
+    # so passthrough — not explicit defaulted mappings — is the safe way.
+    env_file: [".env"]
+    environment:
+      HINDSIGHT_API_WORKER_ID: ${HINDSIGHT_API_WORKER_ID:-hindsight-prod}
+      # Control Plane (Web UI) access key. When set, the UI requires this key
+      # at /login. Keep it unset only for a strictly loopback-only deployment.
+      HINDSIGHT_CP_ACCESS_KEY: ${HINDSIGHT_CP_ACCESS_KEY:-}
+      # Default is a REMOTE OpenAI-compatible provider (the llama sidecar is
+      # NOT started by default). To use bundled llama.cpp instead, start it
+      # with `--profile local-llm` AND override these three to the sidecar
+      # endpoint in .env (see .env.example). Never default to the sidecar URL
+      # while the sidecar is gated behind a profile — the API would point at a
+      # service that isn't running and inference would break (DEP-01).
+      HINDSIGHT_API_LLM_PROVIDER: ${HINDSIGHT_API_LLM_PROVIDER:-openai}
+      HINDSIGHT_API_LLM_BASE_URL: ${HINDSIGHT_API_LLM_BASE_URL:-https://api.openai.com/v1}
+      HINDSIGHT_API_LLM_API_KEY: ${HINDSIGHT_API_LLM_API_KEY:-not-needed}
+      HINDSIGHT_API_LLM_MODEL: ${HINDSIGHT_API_LLM_MODEL:-gpt-4o-mini}
+      HINDSIGHT_API_LLM_TIMEOUT: "${HINDSIGHT_API_LLM_TIMEOUT:-900}"
+      HINDSIGHT_API_RETAIN_LLM_TIMEOUT: "${HINDSIGHT_API_RETAIN_LLM_TIMEOUT:-900}"
+      HINDSIGHT_API_REFLECT_LLM_TIMEOUT: "${HINDSIGHT_API_REFLECT_LLM_TIMEOUT:-900}"
+      HINDSIGHT_API_LLM_CONNECT_TIMEOUT: "${HINDSIGHT_API_LLM_CONNECT_TIMEOUT:-60}"
+      HINDSIGHT_API_LLM_DEBUG_DUMP_4XX: "false"
+      HINDSIGHT_API_DATABASE_URL: postgresql://hindsight:${HINDSIGHT_DB_PASSWORD:?Set HINDSIGHT_DB_PASSWORD in .env}@db:5432/hindsight
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8888/health',timeout=5).status==200 else 1)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    # Resource limits: bound memory/CPU so a runaway ingest or a large
+    # consolidation cannot exhaust the host (DEP-05). Tune in .env.
+    deploy:
+      resources:
+        limits:
+          cpus: "${HINDSIGHT_CPUS_LIMIT:-4}"
+          memory: "${HINDSIGHT_MEMORY_LIMIT:-8G}"
+        reservations:
+          cpus: "${HINDSIGHT_CPUS_RESERVE:-1}"
+          memory: "${HINDSIGHT_MEMORY_RESERVE:-2G}"
+
+volumes:
+  llama_models:
+  pg_data:
+
+networks:
+  hindsight-net:
+    driver: bridge

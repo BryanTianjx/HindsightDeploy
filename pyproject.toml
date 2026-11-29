@@ -3,14 +3,30 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-package-dir = {"" = "02-toolkit/src/hindsight_deploy"}
-packages = ["hindsight_deploy", "hindsight_deploy.infrastructure", "hindsight_deploy.memory"]
+package-dir = {"" = "toolkit/src/hindsight_deploy"}
+packages = [
+    "hindsight_deploy",
+    "hindsight_deploy.infrastructure",
+    "hindsight_deploy.memory",
+    "hindsight_deploy.ops",
+    "hindsight_deploy.clients",
+]
 
 [project]
 name = "hindsight-deploy"
-version = "0.3.0"
-description = "Hindsight External Deployment & Operations Toolkit"
+version = "0.4.0"
+description = "Hindsight Deployment & Operations Toolkit"
+readme = "README.md"
 requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "BryanTianjx" }]
+keywords = ["hindsight", "docker", "deploy", "memory", "operations", "backup", "mcp"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Archiving :: Backup",
+    "Topic :: System :: Systems Administration",
+]
 dependencies = [
     "typer>=0.9.0",
     "pyyaml>=6.0",

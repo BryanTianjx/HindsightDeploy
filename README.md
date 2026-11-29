@@ -17,16 +17,16 @@
 
 ```text
 .
-├── 01-deploy/
+├── deploy/
 │   ├── compose/
 │   │   ├── basic/
 │   │   └── production/
 │   ├── scripts/
 │   └── systemd/
-├── 02-toolkit/
+├── toolkit/
 │   ├── scripts/
 │   └── src/
-├── 03-memory-bank/
+├── memory-bank/
 ├── .env.example
 └── pyproject.toml
 ```
@@ -35,7 +35,7 @@
 
 ### Basic：内置 PostgreSQL
 
-Compose 文件：`01-deploy/compose/basic/hindsight.yaml`
+Compose 文件：`deploy/compose/basic/hindsight.yaml`
 
 使用 Hindsight 内置 PostgreSQL（pg0）。示例默认配置远程 Groq 兼容 LLM provider，因此不是完全离线部署。llama.cpp sidecar 位于 `local-llm` Compose profile，不会自动启动，也不会自动成为 Hindsight 的 LLM provider。首次启动可能下载容器镜像、模型及嵌入模型。
 
@@ -53,7 +53,7 @@ Hindsight 原生支持多成员 LLM 链（见上游 `models` 文档的 Multi-LLM
 
 ### Production：独立 PostgreSQL
 
-Compose 文件：`01-deploy/compose/production/hindsight.yaml`
+Compose 文件：`deploy/compose/production/hindsight.yaml`
 
 使用独立 PostgreSQL/pgvector 服务，数据库端口不发布到宿主机；API、Control Plane 和推理端口默认仅绑定 `127.0.0.1`。首次初始化数据库时会执行 `CREATE EXTENSION vector`；已有数据卷不会重新执行初始化脚本，升级或接入已有数据库前需确认已启用 pgvector。数据库密码建议使用 `openssl rand -hex 32` 生成，避免 URL 中保留字符导致连接字符串解析错误。上线前应固定经过验证的镜像 tag/digest，并配置备份、监控、资源限制和访问控制。
 
@@ -70,7 +70,7 @@ llama.cpp sidecar 与 Basic 模式一样位于 `local-llm` Compose profile（`--
 docker version
 docker compose version
 python3 --version
-./01-deploy/scripts/system-check.sh
+./deploy/scripts/system-check.sh
 ```
 
 ## 启动
@@ -78,7 +78,7 @@ python3 --version
 ### Basic
 
 ```bash
-cd 01-deploy/compose/basic
+cd deploy/compose/basic
 cp .env.example .env
 chmod 600 .env
 # 编辑 .env，填入有效的远程 LLM provider API key
@@ -90,7 +90,7 @@ docker compose --env-file .env -f hindsight.yaml ps
 ### Production
 
 ```bash
-cd 01-deploy/compose/production
+cd deploy/compose/production
 cp .env.example .env
 chmod 600 .env
 # 将 HINDSIGHT_DB_PASSWORD 替换为长且随机的唯一密码
@@ -102,10 +102,10 @@ docker compose --env-file .env -f hindsight.yaml ps
 也可以从任意工作目录运行脚本：
 
 ```bash
-./01-deploy/scripts/deploy.sh --mode basic
-./01-deploy/scripts/deploy.sh --mode production
+./deploy/scripts/deploy.sh --mode basic
+./deploy/scripts/deploy.sh --mode production
 # 部署前先用 Cosign 校验上游官方签名（失败则中止，需已安装 cosign）
-./01-deploy/scripts/deploy.sh --mode basic --verify
+./deploy/scripts/deploy.sh --mode basic --verify
 ```
 
 脚本不会生成或打印数据库密码，也不会通过 SSH 复制 Secret；必须先准备对应 profile 的 `.env` 文件。
@@ -115,11 +115,11 @@ docker compose --env-file .env -f hindsight.yaml ps
 在 Docker 已运行、对应 profile 的 `.env` 已配置后：
 
 ```bash
-./01-deploy/scripts/systemd-install.sh --mode basic
+./deploy/scripts/systemd-install.sh --mode basic
 # 或 --mode production
 systemctl --user status hindsight.service
 journalctl --user -u hindsight.service -f
-./01-deploy/scripts/systemd-install.sh --uninstall
+./deploy/scripts/systemd-install.sh --uninstall
 ```
 
 systemd 用户服务仅负责执行 Compose 生命周期，不会替代 Docker daemon 的系统级启动配置。无登录会话时是否自动启动取决于发行版和 user lingering 配置。
@@ -136,19 +136,76 @@ python -m pip install -e .
 hindsight-deploy --help
 ```
 
+包版本以 `pyproject.toml` 为唯一来源（`hindsight-deploy.__version__` 与
+`cli.__version__` 均从它解析）。
+
+### 命令一览
+
+| 命令 | 作用 |
+| --- | --- |
+| `check` / `status` | 环境与 Compose 项目状态 |
+| `health [--check-llm] [--evidence]` | 全服务健康：docker、容器（识别 unhealthy）、API、数据库、版本；可选真实 LLM 推理探测 |
+| `backup` | 创建备份（上游 `hindsight-admin backup` 优先，`pg_dump` 回退）+ SHA-256 + manifest |
+| `backup-list` / `backup-inspect` / `backup-verify` | 查看与校验备份 |
+| `backup-restore` | 恢复到目标实例（破坏性，先迁移再恢复，校验不过则拒绝） |
+| `backup-drill` | **恢复演练**：在一次性容器中恢复并查询，证明备份真的可恢复 |
+| `backup-retention` / `backup-export` | 保留策略与导出 |
+| `upgrade --tag <tag> [--apply]` | 升级准备：备份门禁 + tag 差异 + 写回 `.env`（默认只报告） |
+| `validate --target <client>` | 客户端接入全链路：配置 → API → MCP 握手 → 工具发现 → Bank 访问 → Recall → Retain |
+| `client-targets` / `client-configure` | 查看/设置各客户端配置面（Hermes / Cursor / Codex / MCP） |
+| `provision` / `manifest` | Memory Bank 声明式管理（JSON Schema 校验 + 异步 Seed 状态 + Drift） |
+| `banks-list` / `banks-init` / `banks-validate` / `banks-permissions` | Bank 管理 |
+| `mcp-capabilities` | MCP 能力广告 |
+| `governance` | Memory 治理策略报告（本地强制 vs 仅声明字段） |
+| `metrics` | 服务端 Prometheus 指标摘要 |
+| `audit [--verify]` | 本地审计日志（含哈希链校验） |
+| `web` | 上游 Control Plane（Web 管理界面）入口 |
+
+另有 `hindsight-memory` 命令组：`validate` / `provision` / `drift` /
+`seed-status` / `report`，用于 Memory Bank 生命周期管理。
+
 运行时路径默认相对于当前用户主目录下的 `hindsight-deploy` 目录；若仓库放置在其他位置，请通过工具配置或后续版本支持的路径选项指定。部署脚本不应被视为已完成生产环境验证。
+
+## Web 管理界面
+
+**本项目不开发自己的 Web UI，直接使用上游 Hindsight Control Plane。**
+
+Control Plane 随镜像提供（Next.js 应用），监听 Control Plane 端口：
+
+- Basic：`http://127.0.0.1:9999`
+- Production：`http://127.0.0.1:9998`
+
+登录页 `/login`，控制台 `/dashboard`。覆盖 Bank 配置与别名、记忆/观察/实体
+浏览、文档与知识库、Pages/Mental Models、Webhooks、Audit Logs、LLM Requests
+追踪、Recall Analyzer 与 Reflect。
+
+访问控制：在 `.env` 中设置 `HINDSIGHT_CP_ACCESS_KEY`（`openssl rand -hex 24`
+生成），登录页需输入该密钥。端口仅绑定 `127.0.0.1`，远程访问请走受控代理
+或 SSH 隧道。
+
+```bash
+hindsight-deploy web        # 打印入口 URL 与说明
+```
 
 ## Hermes 客户端辅助脚本
 
-`02-toolkit/scripts/switch_hermes_to_external.py` 是可选的 Hermes 配置辅助脚本。执行前先备份目标配置，并通过环境变量指定目标目录和 API 地址：
+`toolkit/scripts/switch_hermes_to_external.py` 是可选的 Hermes 配置辅助脚本。执行前先备份目标配置，并通过环境变量指定目标目录和 API 地址：
 
 ```bash
 export HERMES_HOME="$HOME/.hermes"
 export HINDSIGHT_API_URL="http://127.0.0.1:8888"
-python3 02-toolkit/scripts/switch_hermes_to_external.py
+python3 toolkit/scripts/switch_hermes_to_external.py
 ```
 
 脚本会修改发现的 Hindsight 配置文件，将 Hermes 客户端切换为 `local_external`。该客户端模式与服务端数据库后端是两个独立概念；服务端是否使用外部 PostgreSQL 由 `HINDSIGHT_API_DATABASE_URL` 决定。请先检查目标文件清单并确保已有备份；不要在不理解配置变化时直接运行。
+
+推荐改用工具包内的客户端适配器（带 dry-run、备份与完整接入校验）：
+
+```bash
+hindsight-deploy client-targets              # 查看各客户端配置面与状态
+hindsight-deploy client-configure hermes --dry-run
+hindsight-deploy validate --target hermes    # 全链路校验（含 MCP 握手与 recall）
+```
 
 ## 可观测与上游运维
 
@@ -184,22 +241,69 @@ GitHub Actions 工作流入证，claims 校验、Rekor 透明日志存在性与 
 
 ## 备份与恢复
 
-执行升级、迁移或破坏性操作前：
+工具包提供完整的备份—恢复闭环：
+
+```bash
+hindsight-deploy backup                       # 备份（含 SHA-256 + manifest）
+hindsight-deploy backup-list                  # 列出备份
+hindsight-deploy backup-verify <dir>          # 校验完整性
+hindsight-deploy backup-drill <dir>           # 恢复演练：一次性容器内恢复并查询
+hindsight-deploy backup-restore <dir> --yes   # 恢复到目标实例（破坏性）
+hindsight-deploy backup-retention --keep 5    # 保留策略（默认只报告）
+```
+
+也可直接用脚本（systemd 补跑单元调用同一脚本）：
+
+```bash
+./toolkit/scripts/hindsight_backup_cron.sh --mode basic
+./toolkit/scripts/hindsight_restore.sh --backup <dir> --restore-to-container drill
+```
+
+要点：
+
+- 备份目录 `0700`，备份文件、SHA-256 与 manifest `0600`（不依赖 umask）。
+- 优先使用上游 `hindsight-admin backup`（与容器内部布局无关），`pg_dump` 仅作
+  回退；容器名与 `pg_dump` 路径均在运行时解析，不再硬编码。
+- **恢复演练**在一次性容器中进行：先跑迁移、再恢复、然后查询 `banks` 表确认
+  数据可读，最后把 `restore_verified` 回写到 manifest。SHA-256 只能证明文件
+  未损坏，演练才能证明备份真的可恢复。
+- 校验不通过的备份一律拒绝恢复。
+- 上游 `restore` 不会建表：目标实例必须先完成迁移，否则报
+  `relation ... does not exist`。
+
+破坏性操作前的检查清单：
 
 1. 暂停写入或安排维护窗口。
-2. 备份数据库和相关持久化目录。
-3. 校验备份完整性，并记录镜像、配置和版本。
-4. 在隔离环境验证恢复流程。
-5. 确认恢复成功后再恢复客户端流量。
+2. 创建备份并校验。
+3. 在隔离环境演练恢复（`backup-drill`）。
+4. 确认恢复成功后再恢复客户端流量。
 
 不要把 `docker compose down -v` 当作常规重启命令；它会删除 Compose 管理的数据卷。
 
 ## 升级版本
 
-升级前必须按上一节备份（`docker exec -i hindsight-app hindsight-admin backup /tmp/<name>.zip <<< 'y'`，再 `docker cp` 取出并 `unzip -t` 校验）。随后只改 `.env` 的 `HINDSIGHT_IMAGE_TAG`，重建容器即可：
+推荐用工具包执行升级（自带备份门禁）：
 
 ```bash
-cd 01-deploy/compose/basic
+hindsight-deploy upgrade --tag 1.4.0           # 只报告：备份 + tag 差异
+hindsight-deploy upgrade --tag 1.4.0 --apply   # 写回 .env（自动备份 .env）
+./deploy/scripts/deploy.sh --mode basic --upgrade --verify
+```
+
+`deploy.sh` 的完整流水线（任一阶段失败即中止）：
+
+```
+Preflight → 配置校验 → Cosign 签名验证 → Digest 解析 → 备份门禁
+→ Compose 部署 → 数据库迁移检查 → API 健康检查 → LLM 推理检查 → 部署证据
+```
+
+Digest 固定：部署前解析 tag 对应的 `sha256` digest 并导出 `HINDSIGHT_IMAGE`，
+实际部署的是不可变引用，tag 变化不会影响已部署内容。
+
+手工方式：
+
+```bash
+cd deploy/compose/basic
 # 改 .env 里的 HINDSIGHT_IMAGE_TAG=<新版本>
 docker compose --env-file .env -f hindsight.yaml config   # 静态校验
 docker compose --env-file .env -f hindsight.yaml up -d    # 重建，数据卷保留
@@ -226,6 +330,8 @@ curl --fail http://127.0.0.1:8888/health
 
 ## 许可证与贡献
 
-本仓库当前未声明明确的开源许可证。使用、修改或再分发前，请以仓库许可证文件及第三方组件各自许可证为准。
+本仓库采用 [MIT 许可证](LICENSE)。
 
 欢迎通过 Issue 或 Pull Request 提交可复现的问题、修复和文档改进。请勿在 Issue、日志或提交中包含 Secret、个人身份信息或生产数据。
+
+变更记录见 [CHANGELOG.md](CHANGELOG.md)。
