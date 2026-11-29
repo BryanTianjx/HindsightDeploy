@@ -28,6 +28,18 @@ jobs:
           bash -n 01-deploy/scripts/system-check.sh
           bash -n 01-deploy/scripts/systemd-install.sh
       - name: Validate Compose profiles
+        # Each profile declares `env_file: [".env"]`, and Compose resolves that
+        # literally (it does not interpolate the path), so `config` fails when no
+        # .env sits beside the compose file. Stage a throwaway copy with
+        # .env.example standing in as .env — exactly the shape a real deploy has —
+        # and validate there instead of pointing --env-file at the example.
         run: |
-          docker compose --env-file 01-deploy/compose/basic/.env.example -f 01-deploy/compose/basic/hindsight.yaml config --quiet
-          docker compose --env-file 01-deploy/compose/production/.env.example -f 01-deploy/compose/production/hindsight.yaml config --quiet
+          set -euo pipefail
+          for mode in basic production; do
+            tmp="$(mktemp -d)"
+            cp -r "01-deploy/compose/$mode/." "$tmp/"
+            cp "$tmp/.env.example" "$tmp/.env"
+            docker compose --env-file "$tmp/.env" -f "$tmp/hindsight.yaml" config --quiet
+            rm -rf "$tmp"
+            echo "compose config OK: $mode"
+          done

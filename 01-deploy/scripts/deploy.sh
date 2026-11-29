@@ -5,13 +5,18 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 MODE="basic"
+VERIFY=0
 while (($#)); do
   case "$1" in
     --mode)
       [[ $# -ge 2 ]] || { echo "Missing value for --mode" >&2; exit 2; }
       MODE="$2"; shift 2 ;;
+    --verify)
+      VERIFY=1; shift ;;
     --help|-h)
-      echo "Usage: $0 [--mode basic|production]"
+      echo "Usage: $0 [--mode basic|production] [--verify]"
+      echo "  --verify  Cosign-verify the Hindsight image (GitHub Actions"
+      echo "            keyless signature from vectorize-io/hindsight) before deploying."
       exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
@@ -37,6 +42,28 @@ docker compose version >/dev/null 2>&1 || { echo "Docker Compose V2 is required.
 
 cd "$COMPOSE_DIR"
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" config >/dev/null
+
+if [[ "$VERIFY" == 1 ]]; then
+  command -v cosign >/dev/null 2>&1 || {
+    echo "--verify requires cosign. Install: https://github.com/sigstore/cosign/releases" >&2
+    exit 1
+  }
+  HINDSIGHT_IMAGE_REPOSITORY="${HINDSIGHT_IMAGE_REPOSITORY:-ghcr.io/vectorize-io/hindsight}"
+  HINDSIGHT_IMAGE_REFERENCE_TAG="$(
+    grep -E '^HINDSIGHT_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | cut -d= -f2-
+  )"
+  HINDSIGHT_IMAGE_REFERENCE_TAG="${HINDSIGHT_IMAGE_REFERENCE_TAG:-latest}"
+  echo "Verifying image with cosign: ${HINDSIGHT_IMAGE_REPOSITORY}:${HINDSIGHT_IMAGE_REFERENCE_TAG}"
+  cosign verify "${HINDSIGHT_IMAGE_REPOSITORY}:${HINDSIGHT_IMAGE_REFERENCE_TAG}" \
+    --certificate-identity-regexp '^https://github\.com/vectorize-io/hindsight/' \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null \
+    || { echo "Cosign verification FAILED for ${HINDSIGHT_IMAGE_REPOSITORY}:${HINDSIGHT_IMAGE_REFERENCE_TAG}; aborting deploy." >&2; exit 1; }
+  docker pull --quiet "${HINDSIGHT_IMAGE_REPOSITORY}:${HINDSIGHT_IMAGE_REFERENCE_TAG}" >/dev/null \
+    || { echo "Failed to resolve image ${HINDSIGHT_IMAGE_REPOSITORY}:${HINDSIGHT_IMAGE_REFERENCE_TAG} from the registry." >&2; exit 1; }
+  COSIGN_DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' "${HINDSIGHT_IMAGE_REPOSITORY}:${HINDSIGHT_IMAGE_REFERENCE_TAG}" 2>/dev/null || true)"
+  echo "Cosign verification PASSED (signature by vectorize-io/hindsight GitHub Actions release workflow).${COSIGN_DIGEST:+ Pulled digest: ${COSIGN_DIGEST}}"
+fi
+
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" ps
 echo "Deployment requested for profile: $MODE"

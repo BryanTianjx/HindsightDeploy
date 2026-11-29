@@ -47,11 +47,17 @@ docker compose --profile local-llm --env-file .env -f hindsight.yaml up -d
 
 若要让 Hindsight 使用该 sidecar，还需将 LLM provider 配置为 OpenAI 兼容 provider，并将 Base URL 指向 `http://llama:8080/v1`。
 
+#### 多模型 failover 链（可选）
+
+Hindsight 原生支持多成员 LLM 链（见上游 `models` 文档的 Multi-LLM Strategies）：无前缀的 `HINDSIGHT_API_LLM_*` 是成员 0（primary），后备成员从 1 开始编号且不可跳号；`HINDSIGHT_API_LLM_STRATEGY={"mode": "failover"}` 按序尝试，成员失败（含自身重试用尽）后切换下一个，并带指数冷却。官方建议：全局 `HINDSIGHT_API_LLM_MAX_RETRIES=0` 立即切换，把重试预算交给最后一个成员。`.env.example` 中附了 SenseNova 主链 + Nous Portal `Solar Mini 4`（`upstage/solar-mini4:free`，OpenAI 兼容端点 `https://inference-api.nousresearch.com/v1`，key 需在 Portal 的 API Keys 页生成）兜底的完整示例。两处注意事项：启动时会对每个已配置成员发一条测试调用，成员不可用只输出告警、不阻止启动（`HINDSIGHT_API_SKIP_LLM_VERIFICATION=true` 可跳过）；若启用 `HINDSIGHT_API_RETAIN_BATCH_ENABLED=true`，整个批次只会落在第一个支持 batch API 的成员上，不会 fail over。
+
 ### Production：独立 PostgreSQL
 
 Compose 文件：`01-deploy/compose/production/hindsight.yaml`
 
-使用独立 PostgreSQL/pgvector 服务，数据库端口不发布到宿主机；API、Control Plane 和推理端口默认仅绑定 `127.0.0.1`。首次初始化数据库时会执行 `CREATE EXTENSION vector`。已有数据卷不会重新执行初始化脚本，升级或接入已有数据库前需确认已启用 pgvector。数据库密码建议使用 `openssl rand -hex 32` 生成，避免 URL 中保留字符导致连接字符串解析错误。上线前应固定经过验证的镜像 tag/digest，并配置备份、监控、资源限制和访问控制。
+使用独立 PostgreSQL/pgvector 服务，数据库端口不发布到宿主机；API、Control Plane 和推理端口默认仅绑定 `127.0.0.1`。首次初始化数据库时会执行 `CREATE EXTENSION vector`；已有数据卷不会重新执行初始化脚本，升级或接入已有数据库前需确认已启用 pgvector。数据库密码建议使用 `openssl rand -hex 32` 生成，避免 URL 中保留字符导致连接字符串解析错误。上线前应固定经过验证的镜像 tag/digest，并配置备份、监控、资源限制和访问控制。
+
+llama.cpp sidecar 与 Basic 模式一样位于 `local-llm` Compose profile（`--profile local-llm` 启动），不是 `hindsight` 服务的启动硬依赖；默认 LLM provider 指向该 sidecar 的 OpenAI 兼容端点，使用远程 provider 时在 `.env` 中覆盖 `HINDSIGHT_API_LLM_PROVIDER` / `HINDSIGHT_API_LLM_BASE_URL` / `HINDSIGHT_API_LLM_MODEL`。`HINDSIGHT_API_WORKER_ID` 默认为 `hindsight-prod`，保证容器重建后 worker 身份稳定（上游官方部署建议）。
 
 ## 环境要求
 
@@ -98,6 +104,8 @@ docker compose --env-file .env -f hindsight.yaml ps
 ```bash
 ./01-deploy/scripts/deploy.sh --mode basic
 ./01-deploy/scripts/deploy.sh --mode production
+# 部署前先用 Cosign 校验上游官方签名（失败则中止，需已安装 cosign）
+./01-deploy/scripts/deploy.sh --mode basic --verify
 ```
 
 脚本不会生成或打印数据库密码，也不会通过 SSH 复制 Secret；必须先准备对应 profile 的 `.env` 文件。
@@ -142,6 +150,30 @@ python3 02-toolkit/scripts/switch_hermes_to_external.py
 
 脚本会修改发现的 Hindsight 配置文件，将 Hermes 客户端切换为 `local_external`。该客户端模式与服务端数据库后端是两个独立概念；服务端是否使用外部 PostgreSQL 由 `HINDSIGHT_API_DATABASE_URL` 决定。请先检查目标文件清单并确保已有备份；不要在不理解配置变化时直接运行。
 
+## 可观测与上游运维
+
+- `/health`：API 健康与数据库连接池状态（见上文故障排查）。
+- `/metrics`：Prometheus 指标（LLM 调用、token、延迟），可接入官方 dashboards（上游 `monitoring/grafana/`）或自建 Grafana。
+- `hindsight-admin`：上游镜像内置的管理 CLI，用于迁移、bank 修复和卡死任务恢复。进入容器执行，例如：
+  `docker exec -it hindsight-app hindsight-admin --help`。
+- 设 `HINDSIGHT_API_WORKER_ENABLED=false` 并独立运行 `hindsight-worker` 是官方支持的水平扩缩方式；单机部署无需操作。
+
+## 镜像完整性验证
+
+上游镜像均以 Cosign 签名。拉取固定 digest 后可验证（需安装 [cosign](https://github.com/sigstore/cosign)）：
+
+```bash
+DIGEST=$(docker image inspect ghcr.io/vectorize-io/hindsight:latest --format '{{index .RepoDigests 0}}')
+cosign verify "$DIGEST" \
+  --certificate-identity-regexp '^https://github\.com/vectorize-io/hindsight/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+本机验证记录（cosign v3.1.4，`~/.local/bin/cosign`）：v1.3.0 运行镜像 digest
+`sha256:469ca4b4…69c9ff5` 已验证通过——签名由
+`vectorize-io/hindsight/.github/workflows/release.yml@refs/tags/v1.3.0` 的
+GitHub Actions 工作流入证，claims 校验、Rekor 透明日志存在性与 Fulcio CA 链三项均通过。
+
 ## 网络与安全
 
 - 不要将管理端口、API 或 PostgreSQL 直接暴露到公网。
@@ -161,6 +193,25 @@ python3 02-toolkit/scripts/switch_hermes_to_external.py
 5. 确认恢复成功后再恢复客户端流量。
 
 不要把 `docker compose down -v` 当作常规重启命令；它会删除 Compose 管理的数据卷。
+
+## 升级版本
+
+升级前必须按上一节备份（`docker exec -i hindsight-app hindsight-admin backup /tmp/<name>.zip <<< 'y'`，再 `docker cp` 取出并 `unzip -t` 校验）。随后只改 `.env` 的 `HINDSIGHT_IMAGE_TAG`，重建容器即可：
+
+```bash
+cd 01-deploy/compose/basic
+# 改 .env 里的 HINDSIGHT_IMAGE_TAG=<新版本>
+docker compose --env-file .env -f hindsight.yaml config   # 静态校验
+docker compose --env-file .env -f hindsight.yaml up -d    # 重建，数据卷保留
+```
+
+几个实测要点（v1.2.0 → v1.3.0）：
+
+- **数据库迁移随容器启动自动执行**（`HINDSIGHT_API_RUN_MIGRATIONS_ON_STARTUP` 默认 `true`）。v1.3.0 新增 6 个 Alembic 迁移，含 `banks.kind` 列与 `kb_documents`/`kb_passages` 表；升级前的那份备份是唯一回滚路径。
+- 用 `docker exec hindsight-app /app/api/.venv/bin/python -c "..."` 直接查 `alembic_version` 与各表行数，比对升级前后基线（API 的 `/stats` 有缓存，不能当进度看）。
+- 迁移完成后用 `hindsight-admin worker-status` 确认任务已被新 worker 认领（`others: none`）；`stop_grace_period: 75s` 让旧容器在重建前把任务交还，避免任务悬挂。
+- **知识库（KB）自 v1.3.0 起默认开启**（`HINDSIGHT_API_ENABLE_KB` 默认 `true`），无需额外配置；如需关闭显式设为 `false`。
+- `.env` 中现有变量在新版本均未移除；新增的约 60 个 `HINDSIGHT_API_KB_*` 变量都有默认值，只在需要调优时设置。
 
 ## 故障排查
 

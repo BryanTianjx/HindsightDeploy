@@ -68,25 +68,33 @@ echo "Check: systemctl --user status $SERVICE_NAME.service"
 echo "Logs:  journalctl --user -u $SERVICE_NAME.service"
 
 # ── Also install the boot catch-up backup unit ─────────────────────────────
-CATCHUP_UNIT_FILE="$UNIT_DIR/hindsight-backup-catchup.service"
-cat > "$CATCHUP_UNIT_FILE" <<'EOF'
+# Only when the backup script it runs actually exists: installing a unit whose
+# ExecStart is missing makes every boot log a failure and gives false confidence
+# that a catch-up backup ran. The unit is optional, so skip with a notice.
+BACKUP_SCRIPT="$REPO_ROOT/02-toolkit/scripts/hindsight_backup_cron.sh"
+if [[ -x "$BACKUP_SCRIPT" ]]; then
+  CATCHUP_UNIT_FILE="$UNIT_DIR/hindsight-backup-catchup.service"
+  cat > "$CATCHUP_UNIT_FILE" <<EOF
 [Unit]
 Description=Hindsight External boot catch-up backup
-Documentation=file:///home/administrator/hindsight-deploy/01-deploy/docs/
+Documentation=file://$REPO_ROOT/01-deploy/docs/
 After=network-online.target hindsight.service
 Wants=hindsight.service
 
 [Service]
 Type=oneshot
-ExecStart=$REPO_ROOT/02-toolkit/scripts/hindsight_backup_cron.sh --catch-up
+ExecStart=$BACKUP_SCRIPT --catch-up
 TimeoutStartSec=300
 
 [Install]
 WantedBy=default.target
 EOF
-chmod 600 "$CATCHUP_UNIT_FILE"
-systemctl --user daemon-reload
-systemctl --user enable "$CATCHUP_UNIT_FILE"
-echo "Installed $CATCHUP_UNIT_FILE"
+  chmod 600 "$CATCHUP_UNIT_FILE"
+  systemctl --user daemon-reload
+  systemctl --user enable "$CATCHUP_UNIT_FILE"
+  echo "Installed $CATCHUP_UNIT_FILE"
+else
+  echo "Skipping catch-up backup unit: $BACKUP_SCRIPT not found (optional)." >&2
+fi
 echo "For boot without an active login, enable user lingering if appropriate."
 

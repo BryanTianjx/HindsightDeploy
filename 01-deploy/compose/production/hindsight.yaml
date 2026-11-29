@@ -7,6 +7,7 @@ services:
     image: pgvector/pgvector:${POSTGRES_IMAGE_TAG:-pg18}
     container_name: hindsight-db
     restart: unless-stopped
+    networks: [hindsight-net]
     environment:
       POSTGRES_USER: hindsight
       POSTGRES_PASSWORD: ${HINDSIGHT_DB_PASSWORD:?Set HINDSIGHT_DB_PASSWORD in .env}
@@ -24,6 +25,11 @@ services:
     image: ghcr.io/ggml-org/llama.cpp:${LLAMA_CPP_IMAGE_TAG:-server}
     container_name: hindsight-prod-llama
     restart: unless-stopped
+    # Optional sidecar: start with `--profile local-llm` when using local
+    # inference. Omit the profile for a remote OpenAI-compatible LLM provider
+    # (override HINDSIGHT_API_LLM_PROVIDER / BASE_URL / MODEL in .env).
+    profiles: ["local-llm"]
+    networks: [hindsight-net]
     environment:
       LLAMA_ARG_HOST: 0.0.0.0
       LLAMA_ARG_PORT: "8080"
@@ -50,14 +56,21 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      llama:
-        condition: service_healthy
+    # Official guidance: allow >60s for the worker to hand tasks back on shutdown.
+    stop_grace_period: 75s
+    shm_size: "1g"
+    networks: [hindsight-net]
     ports:
       - "127.0.0.1:8889:8888"
       - "127.0.0.1:9998:9999"
+    # Pass .env through to the container: multi-LLM chain members
+    # (HINDSIGHT_API_LLM_<n>_*) and strategy must be contiguous from 1,
+    # so passthrough — not explicit defaulted mappings — is the safe way.
+    env_file: [".env"]
     environment:
-      HINDSIGHT_API_LLM_PROVIDER: openai
-      HINDSIGHT_API_LLM_BASE_URL: http://llama:8080/v1
+      HINDSIGHT_API_WORKER_ID: ${HINDSIGHT_API_WORKER_ID:-hindsight-prod}
+      HINDSIGHT_API_LLM_PROVIDER: ${HINDSIGHT_API_LLM_PROVIDER:-openai}
+      HINDSIGHT_API_LLM_BASE_URL: ${HINDSIGHT_API_LLM_BASE_URL:-http://llama:8080/v1}
       HINDSIGHT_API_LLM_API_KEY: ${HINDSIGHT_API_LLM_API_KEY:-not-needed}
       HINDSIGHT_API_LLM_MODEL: ${HINDSIGHT_API_LLM_MODEL:-gemma-4-e2b-it}
       HINDSIGHT_API_LLM_TIMEOUT: "${HINDSIGHT_API_LLM_TIMEOUT:-900}"
@@ -76,3 +89,7 @@ services:
 volumes:
   llama_models:
   pg_data:
+
+networks:
+  hindsight-net:
+    driver: bridge
