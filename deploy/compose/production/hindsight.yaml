@@ -103,7 +103,12 @@ services:
       HINDSIGHT_API_REFLECT_LLM_TIMEOUT: "${HINDSIGHT_API_REFLECT_LLM_TIMEOUT:-900}"
       HINDSIGHT_API_LLM_CONNECT_TIMEOUT: "${HINDSIGHT_API_LLM_CONNECT_TIMEOUT:-60}"
       HINDSIGHT_API_LLM_DEBUG_DUMP_4XX: "false"
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
       HINDSIGHT_API_DATABASE_URL: postgresql://hindsight:${HINDSIGHT_DB_PASSWORD:?Set HINDSIGHT_DB_PASSWORD in .env}@db:5432/hindsight
+    volumes:
+      # Keep the embedding model and local reranker across recreates; otherwise
+      # a recreate re-downloads them and fails outright when the Hub is down.
+      - hf_cache:/home/hindsight/.cache/huggingface
     healthcheck:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8888/health',timeout=5).status==200 else 1)\""]
       interval: 30s
@@ -122,6 +127,7 @@ services:
           memory: "${HINDSIGHT_MEMORY_RESERVE:-2G}"
 
 volumes:
+  hf_cache:
   llama_models:
   pg_data:
 

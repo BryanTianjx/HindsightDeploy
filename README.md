@@ -181,6 +181,43 @@ HINDSIGHT_API_LLM_1_MAX_RETRIES=2
 | 访问密钥 | `HINDSIGHT_CP_ACCESS_KEY` 为 Web UI 加登录密钥 |
 | worker 身份 | `HINDSIGHT_API_WORKER_ID` 固定，容器重建后任务不会悬挂 |
 | 优雅停机 | `stop_grace_period: 75s`，让 worker 把在途任务交还 |
+| 模型缓存 | `hf_cache` 卷挂到 `/home/hindsight/.cache/huggingface`，重建不重下模型 |
+| HF 镜像 | `HF_ENDPOINT` 指向可达的 Hub；不可达时 API 会启动失败（`LocalEntryNotFoundError`） |
+
+### 性能调优（可选）
+
+两个默认行为在 CPU 机器上代价很高，可在 `.env` 中覆盖：
+
+| 变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `HINDSIGHT_API_{CONSOLIDATION,RETAIN,REFLECT}_LLM_REASONING_EFFORT` | 未设置 | 设 `none` 关闭模型的扩展思考。默认开启思考的模型（如 SenseNova 6.8 flash-lite）会把整段超时预算消耗在推理 token 上，正文为空并触发 `OutputTooLongError` |
+| `HINDSIGHT_API_LLM_REASONING_EFFORT` | 未设置 | 上述操作级变量的兜底 |
+| `HINDSIGHT_API_RERANKER_LOCAL_BUCKET_BATCHING` | `false` | 按长度分桶打分，减少 padding 浪费 |
+| `HINDSIGHT_API_RERANKER_LOCAL_BATCH_SIZE` | `32` | 本地 reranker 的批大小 |
+| `HINDSIGHT_API_RERANKER_MAX_CANDIDATES` | `300` | 进入 reranker 的候选上限（RRF 预筛后） |
+| `HINDSIGHT_API_RERANKER_MAX_TOKENS_PER_CANDIDATE` | 不限 | 打分前截断超长候选 |
+
+本机实测（4 vCPU / 8 GiB，sensenova-6.8-flash-lite + 本地 `hs-rerank-1`）：
+`REASONING_EFFORT=none` 让 consolidation 单批从 58.6s 失败降为 6.4s（`thoughts_tokens=0`）；
+reranker 三项一起开让 recall 从 49s 降到 10s（rerank 阶段 76.9s → 9.2s）。
+候选上限调小会牺牲召回精度，收益与损失需实测权衡。
+
+超时分层实测依据（修复后 91 次 consolidation / 32 次 dedup / 2 次 retain，0 错误）：
+consolidation p50=12.2s / p90=29.9s / p99=47.6s / max=64.0s；
+dedup p50=4.2s / max=42.1s；retain p50=13.2s / max=14.8s。
+据此定档：全局 300s、consolidation 180s、retain 120s、reflect 60s。
+reflect 原继承 900s，但其 wall timeout 只有 300s —— 单次请求的截止时间
+大于整个操作的墙钟，等于形同虚设。
+
+Failover 链：主 SenseNova 不变，成员 1 = opencode-go / hy4-flash-free，
+成员 2 = MiniMax-CN / MiniMax-M3.1-Flash。两者都用 Hindsight 自己的
+`OpenAICompatibleLLM` 跑过真实 consolidation 负载并返回合法 JSON。
+MiniMax-CN 拒绝 `reasoning_effort=none`，必须按成员覆盖为 `low`。
+实测主成员不可达时，4.4s 内自动切到成员 1，cooldown 60s 生效。
+
+记忆质量评估工具：`toolkit/scripts/memory_quality_eval.py`（6 个探针覆盖
+保留/召回/排序/时间/冲突/忠实度，探针用 PATCH 置为 invalidated，可逆且
+只清理自己创建的），结果说明见 `memory-bank/quality-eval.md`。
 
 ---
 
@@ -520,6 +557,10 @@ hindsight-deploy health --check-llm
 | 任务卡在 processing | `hindsight-admin worker-status`；容器重建会留下旧 worker 身份的任务，用 `decommission-worker` 释放 |
 | 恢复报 `relation ... does not exist` | 目标实例没跑迁移，先 `run-db-migration` |
 | Compose 启动即失败 | 镜像 tag 缺失会 fail closed（这是设计），确认 `.env` 里有 `HINDSIGHT_IMAGE_TAG` |
+| 启动报 `LocalEntryNotFoundError` | HF Hub 不可达且模型未在本地。设 `HF_ENDPOINT` 指向可达的 Hub（如 `https://hf-mirror.com`），并确保 `hf_cache` 卷已挂载 |
+| 重建后模型被重新下载 | `hf_cache` 卷缺失，模型缓存在容器可写层，重建即丢；补上卷并重新拉取一次 |
+| consolidation 一直 `processing` | 模型默认开扩展思考，推理 token 吃满超时预算。设 `HINDSIGHT_API_CONSOLIDATION_LLM_REASONING_EFFORT=none`，并用 `llm-requests` 确认 `thoughts_tokens=0` |
+| recall 超过客户端超时 | 本地 reranker 在 CPU 上打分太慢。开 `RERANKER_LOCAL_BUCKET_BATCHING`、`MAX_CANDIDATES`，见「性能调优」 |
 
 按实际 profile 调整端口（8888/9999 basic，8889/9998 production）。
 API 路径、环境变量与数据库配置以所部署 Hindsight 版本的上游文档为准。
