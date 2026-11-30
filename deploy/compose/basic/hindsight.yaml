@@ -79,6 +79,11 @@ services:
       HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
     volumes:
       - pg_data:/home/hindsight/.pg0
+      # The embedding model (intfloat/multilingual-e5-small) and the local
+      # reranker (hindsight-ai/hs-rerank-1) live in the HF cache. Without a
+      # volume they live in the container's writable layer, so every recreate
+      # re-downloads them — and fails outright when the Hub is unreachable.
+      - hf_cache:/home/hindsight/.cache/huggingface
     healthcheck:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8888/health',timeout=5).status==200 else 1)\""]
       interval: 30s
@@ -97,6 +102,7 @@ services:
           memory: "${HINDSIGHT_MEMORY_RESERVE:-2G}"
 
 volumes:
+  hf_cache:
   llama_models:
   pg_data:
 
