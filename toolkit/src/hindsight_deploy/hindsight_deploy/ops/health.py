@@ -51,6 +51,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..app import get_compose_file, get_project_name
 from ..memory.api_client import HindsightAPIError, HindsightClient
+from .compose import (ContainerResolutionError, compose_service_ids,
+                      resolve_env_file)
 
 # Every docker/compose probe is a short, read-only query.
 COMMAND_TIMEOUT = 30
@@ -291,46 +293,46 @@ class HealthMonitor:
         """Resolve one service's container id via Compose.
 
         Returns ``(container_id, error)``; a missing container is not an
-        error, it is a service that is not running.
+        error, it is a service that is not running. That is the difference
+        from the backup subsystem, which must refuse instead: health
+        reports, backup acts.
         """
         if compose_file is None:
             return None, "no compose file for this deployment"
-        command = ["docker", "compose"]
-        env_file = compose_file.parent / ".env"
-        if not env_file.is_file():
-            # The compose files interpolate required variables
-            # (${HINDSIGHT_IMAGE_TAG:?...}), so the file cannot even be
-            # parsed without an env file. Fall back to the checked-in
-            # example purely for interpolation — `compose ps` is read-only
-            # and never creates anything, so the values are only used to
-            # resolve the service list. Without this, an undeployed
-            # production profile would report "probe failed" instead of
-            # the accurate "service missing".
-            example = compose_file.parent / ".env.example"
-            if example.is_file():
-                env_file = example
-        if env_file.is_file():
-            command.extend(["--env-file", str(env_file)])
-        command.extend(["-f", str(compose_file), "-p", project])
-        for profile in profiles:
-            # `--profile` is a global `docker compose` option; without it
-            # Compose does not resolve a service that belongs to an
-            # inactive profile.
-            command.extend(["--profile", profile])
-        command.extend(["ps", "-q", "--all", service])
         try:
-            result = subprocess.run(
-                command,
-                capture_output=True, text=True, timeout=COMMAND_TIMEOUT,
+            ids = compose_service_ids(
+                compose_file, project, service,
+                env_file=resolve_env_file(compose_file),
+                profiles=profiles,
+                include_stopped=True,
+                timeout=COMMAND_TIMEOUT,
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return None, f"compose ps failed: {exc}"
-        if result.returncode != 0:
-            stderr = (result.stderr or "").strip()
-            return None, (f"compose ps failed: {stderr[:200]}" if stderr
-                          else "compose ps failed")
-        ids = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
-        return (ids[0] if ids else None), None
+        except ContainerResolutionError as exc:
+            return None, f"compose ps failed: {str(exc)[:200]}"
+        if not ids:
+            return None, None
+        # `--all` lists stopped containers too. After a recreate a stale
+        # exited container can still sit next to the live one, so the first
+        # id is not necessarily the running one. Pick by runtime state:
+        # a running container wins, and a healthy one wins over an
+        # unhealthy one.
+        if len(ids) == 1:
+            return ids[0], None
+        best: Optional[Tuple[Tuple[int, int], str]] = None
+        for candidate in ids:
+            state, health = self._inspect_state(candidate)
+            if state is None:
+                # Could not read it; keep it as a last resort only.
+                rank = (0, 0)
+            elif state == "running":
+                rank = (2, 1 if health == "healthy" else 0)
+            else:
+                rank = (1, 0)
+            if best is None or rank > best[0]:
+                best = (rank, candidate)
+        if best is None:  # pragma: no cover - ids is non-empty here
+            return None, None
+        return best[1], None
 
     def _inspect_state(self, container_id: str) -> Tuple[Optional[str], Optional[str]]:
         """Read the container's runtime state and health status."""
