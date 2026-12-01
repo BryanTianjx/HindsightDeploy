@@ -6,9 +6,8 @@ import hashlib
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import typer
 
@@ -255,7 +254,6 @@ def port_in_use_cmd(port: int) -> bool:
     """
     result = run_cmd(["ss", "-ltn"], timeout=15, check=False)
     if result.returncode == 0:
-        needle = f":{port}"
         for line in result.stdout.splitlines()[1:]:
             parts = line.split()
             if not parts:

@@ -12,23 +12,55 @@ version bump or rename broke it. This module replaces that with:
 The actual dump is produced by the upstream-managed interface
 (``hindsight-admin backup``), which is schema-aware and independent of the
 container layout; ``pg_dump`` is only a fallback.
+
+Reliability rules enforced here:
+
+* Containers are resolved through the **Compose service** of a **named
+  project** (``ops.compose``), never through a ``docker ps --filter name=``
+  substring match — the llama.cpp sidecar must never be a data target.
+* A backup directory holds exactly **one** artifact, and the manifest must
+  name that artifact. Ambiguity is an error, never a silent "take the
+  first".
+* Backup ids are **UUIDs** (with an optional readable label prefix), and an
+  existing backup directory is never overwritten.
+* Retention never deletes a backup whose manifest says ``restore_verified``.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from ..app import get_compose_file, get_project_name
+from .compose import (
+    API_SERVICE,
+    DB_SERVICE,
+    ContainerResolutionError,
+    ResolvedContainer,
+    compose_args,
+    resolve_service_container,
+)
 
 ARTIFACT_NAME = "hindsight-backup.zip"
 CHECKSUM_SUFFIX = ".sha256"
 MANIFEST_NAME = "manifest.json"
 BACKUP_VERSION = "1.0"
+# Backup manifests this tool knows how to read.
+SUPPORTED_BACKUP_VERSIONS: Tuple[str, ...] = (BACKUP_VERSION,)
+# A backup directory may hold exactly one of these.
+ARTIFACT_PATTERNS: Tuple[str, ...] = ("*.zip", "*.dump")
+
+
+class BackupError(RuntimeError):
+    """Raised when a directory is not a single, trustworthy backup."""
 
 
 @dataclass
@@ -48,6 +80,11 @@ class BackupArtifact:
     def checksum_path(self) -> Path:
         return Path(str(self.artifact) + CHECKSUM_SUFFIX)
 
+    @property
+    def restore_verified(self) -> bool:
+        """True when a recovery drill has proven this backup restorable."""
+        return bool(self.manifest.get("restore_verified", False))
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "directory": str(self.directory),
@@ -55,7 +92,7 @@ class BackupArtifact:
             "size_bytes": self.artifact.stat().st_size if self.artifact.exists() else 0,
             "checksum": self.checksum,
             "manifest": self.manifest,
-            "restore_verified": bool(self.manifest.get("restore_verified", False)),
+            "restore_verified": self.restore_verified,
         }
 
 
@@ -65,46 +102,50 @@ class DatabaseAdapter:
     No container name or PostgreSQL path is hard-coded: the container is
     discovered from the compose project, and ``pg_dump`` is located inside
     the container at runtime.
+
+    Discovery is fail-closed: if the compose service cannot be resolved to
+    exactly one container, a ``ContainerResolutionError`` is raised instead
+    of falling back to a guessed name (which could be the llama sidecar).
     """
 
     def __init__(self, mode: str = "basic", compose_file: Optional[Path] = None,
-                 env_file: Optional[Path] = None) -> None:
+                 env_file: Optional[Path] = None,
+                 project_name: Optional[str] = None) -> None:
         self.mode = mode
-        self.compose_file = compose_file
-        self.env_file = env_file
+        self.compose_file = Path(compose_file) if compose_file else get_compose_file(mode)
+        self.env_file = Path(env_file) if env_file else None
+        self.project_name = project_name or get_project_name(mode)
 
     # ── container discovery ──────────────────────────────────────────────
+    def api_container(self) -> ResolvedContainer:
+        """Resolve the Hindsight API container of this compose project."""
+        return resolve_service_container(
+            self.compose_file, self.project_name, API_SERVICE, self.env_file)
+
+    def db_container(self) -> ResolvedContainer:
+        """Resolve the PostgreSQL container (production profile)."""
+        return resolve_service_container(
+            self.compose_file, self.project_name, DB_SERVICE, self.env_file)
+
     def container_name(self) -> str:
-        """Resolve the running Hindsight container for this mode."""
-        default = "hindsight-prod-app" if self.mode == "production" else "hindsight-app"
-        try:
-            result = subprocess.run(
-                ["docker", "ps", "--filter", "name=hindsight", "--format", "{{.Names}}"],
-                capture_output=True, text=True, timeout=30,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return default
-        if result.returncode != 0:
-            return default
-        names = [n.strip() for n in result.stdout.splitlines() if n.strip()]
-        if self.mode == "production":
-            matches = [n for n in names if "prod" in n]
-        else:
-            matches = [n for n in names if "prod" not in n]
-        return matches[0] if matches else default
+        """Resolve the running Hindsight API container for this mode."""
+        return self.api_container().handle
 
     # ── dump command ─────────────────────────────────────────────────────
-    def pg_dump_command(self) -> List[str]:
+    def pg_dump_command(self, container: Optional[str] = None) -> List[str]:
         """Return the argv for a compressed dump, or raise if unavailable."""
-        container = self.container_name()
         if self.mode == "production":
-            if not self.compose_file:
-                raise RuntimeError("production mode needs a compose file to reach the db service")
-            env_flag = ["--env-file", str(self.env_file)] if self.env_file and self.env_file.is_file() else []
-            return ["docker", "compose", *env_flag, "-f", str(self.compose_file),
-                    "exec", "-T", "db", "pg_dump", "-U", "hindsight", "-d", "hindsight", "-Fc"]
+            # Fail closed: the db service must resolve to exactly one
+            # container before we shell out to it.
+            self.db_container()
+            return compose_args(
+                self.compose_file, self.project_name,
+                ["exec", "-T", DB_SERVICE, "pg_dump", "-U", "hindsight",
+                 "-d", "hindsight", "-Fc"],
+                self.env_file)
         # Basic: embedded pg0 inside the Hindsight container. Locate pg_dump
         # at runtime instead of pinning an installation version directory.
+        container = container or self.container_name()
         pg_bin = self._locate_pg_dump(container)
         if not pg_bin:
             raise RuntimeError(f"could not locate pg_dump inside container {container}")
@@ -117,7 +158,7 @@ class DatabaseAdapter:
             result = subprocess.run(
                 ["docker", "exec", container, "bash", "-lc",
                  "ls -d /home/hindsight/.pg0/installation/*/bin/pg_dump 2>/dev/null | sort -V | tail -1"],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=30, check=False,
             )
         except (OSError, subprocess.SubprocessError):
             return ""
@@ -128,28 +169,50 @@ class BackupManager:
     """Creates backups and manages the resulting artifacts."""
 
     def __init__(self, output_dir: Optional[Path] = None, mode: str = "basic",
-                 compose_file: Optional[Path] = None, env_file: Optional[Path] = None) -> None:
+                 compose_file: Optional[Path] = None, env_file: Optional[Path] = None,
+                 project_name: Optional[str] = None) -> None:
         self.output_dir = Path(output_dir) if output_dir else Path.home() / ".hindsight" / "backups"
         self.mode = mode
-        self.adapter = DatabaseAdapter(mode, compose_file, env_file)
+        self.adapter = DatabaseAdapter(mode, compose_file, env_file, project_name)
 
     # ── creation ─────────────────────────────────────────────────────────
+    @staticmethod
+    def new_backup_id(label: Optional[str] = None) -> str:
+        """Return a unique backup id: readable label prefix + UUID.
+
+        The UUID makes collisions impossible, so a backup can never land in
+        a directory that already holds one (a second timestamp-stamped
+        backup used to overwrite the first).
+        """
+        token = uuid.uuid4().hex
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", label or "").strip("-._")
+        return f"{slug}-{token}" if slug else token
+
     def create(self, label: Optional[str] = None) -> BackupArtifact:
         """Create a backup artifact and return it."""
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        backup_id = self.new_backup_id(label)
         # The output root holds full database dumps: keep it private too.
         self.ensure_directory(self.output_dir)
-        directory = self.ensure_directory(self.output_dir / (label or stamp))
+        directory = self.output_dir / backup_id
+        # mkdir(exist_ok=False) is atomic: a backup can never land in a
+        # directory that already holds one, even under a concurrent run.
+        try:
+            directory.mkdir(parents=False, exist_ok=False)
+        except FileExistsError as exc:
+            raise RuntimeError(
+                f"refusing to overwrite an existing backup directory: {directory}") from exc
+        self._chmod(directory, 0o700)
         artifact_path = directory / ARTIFACT_NAME
         method = "pg_dump"
 
         # Prefer the upstream-managed backup: schema-aware and layout-independent.
-        container = self.adapter.container_name()
+        resolved = self.adapter.api_container()
+        container = resolved.handle
         upstream_ok = False
         try:
             upstream_ok = subprocess.run(
                 ["docker", "exec", "-i", container, "hindsight-admin", "backup", "/tmp/hs-backup.zip"],
-                capture_output=True, text=True, timeout=1800,
+                capture_output=True, text=True, timeout=1800, check=False,
             ).returncode == 0
         except (OSError, subprocess.SubprocessError):
             upstream_ok = False
@@ -158,16 +221,17 @@ class BackupManager:
             method = "hindsight-admin backup"
             copied = subprocess.run(
                 ["docker", "cp", f"{container}:/tmp/hs-backup.zip", str(artifact_path)],
-                capture_output=True, text=True, timeout=1800,
+                capture_output=True, text=True, timeout=1800, check=False,
             )
             subprocess.run(["docker", "exec", container, "rm", "-f", "/tmp/hs-backup.zip"],
-                           capture_output=True, timeout=60)
+                           capture_output=True, timeout=60, check=False)
             if copied.returncode != 0:
                 raise RuntimeError(f"docker cp failed: {copied.stderr.strip()[:300]}")
         else:
-            dump = self.adapter.pg_dump_command()
+            dump = self.adapter.pg_dump_command(container)
             with self._open_secure(artifact_path) as out:
-                result = subprocess.run(dump, stdout=out, stderr=subprocess.PIPE, timeout=3600)
+                result = subprocess.run(dump, stdout=out, stderr=subprocess.PIPE,
+                                        timeout=3600, check=False)
             if result.returncode != 0:
                 artifact_path.unlink(missing_ok=True)
                 raise RuntimeError(
@@ -178,7 +242,8 @@ class BackupManager:
             raise RuntimeError("backup produced an empty artifact")
 
         checksum = self.write_checksum(artifact_path)
-        manifest = self.write_manifest(directory, artifact_path, checksum, method, container)
+        manifest = self.write_manifest(directory, artifact_path, checksum, method,
+                                       resolved.display, backup_id=backup_id)
         return BackupArtifact(directory=directory, artifact=artifact_path,
                               checksum=checksum, manifest=manifest)
 
@@ -221,7 +286,8 @@ class BackupManager:
         return checksum
 
     def write_manifest(self, directory: Path, artifact_path: Path, checksum: str,
-                       method: str, container: str) -> Dict[str, Any]:
+                       method: str, container: str,
+                       backup_id: Optional[str] = None) -> Dict[str, Any]:
         manifest: Dict[str, Any] = {
             "backup_version": BACKUP_VERSION,
             "deployment_mode": self.mode,
@@ -233,71 +299,166 @@ class BackupManager:
             "size_bytes": artifact_path.stat().st_size,
             "restore_verified": False,
         }
+        if backup_id:
+            manifest["backup_id"] = backup_id
         path = directory / MANIFEST_NAME
         path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         self._chmod(path, 0o600)
         return manifest
 
     # ── listing / inspection ─────────────────────────────────────────────
+    @staticmethod
+    def artifacts_in(directory: Path) -> List[Path]:
+        """Every artifact candidate in *directory* (sidecars excluded)."""
+        found: List[Path] = []
+        for pattern in ARTIFACT_PATTERNS:
+            found.extend(directory.glob(pattern))
+        return sorted(found)
+
+    @staticmethod
+    def read_manifest(directory: Path) -> Tuple[Dict[str, Any], Optional[str]]:
+        """Return (manifest, error). An unreadable manifest yields ({}, error)."""
+        manifest_path = directory / MANIFEST_NAME
+        if not manifest_path.is_file():
+            return {}, f"no {MANIFEST_NAME}"
+        try:
+            raw = manifest_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return {}, f"cannot read {MANIFEST_NAME}: {exc}"
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            return {}, f"{MANIFEST_NAME} is not valid JSON: {exc}"
+        if not isinstance(data, dict):
+            return {}, f"{MANIFEST_NAME} is not a JSON object"
+        return data, None
+
+    def _inspect_directory(self, directory: Path) -> Tuple[Optional[BackupArtifact], Optional[str]]:
+        """Resolve one backup directory.
+
+        Returns (backup, None) for a usable backup, (None, reason) when the
+        directory is not a trustworthy backup, and (None, None) when it holds
+        no artifact at all (not a backup directory).
+        """
+        artifacts = self.artifacts_in(directory)
+        if not artifacts:
+            return None, None
+        if len(artifacts) > 1:
+            names = ", ".join(a.name for a in artifacts)
+            return None, (f"ambiguous backup directory: {len(artifacts)} artifacts "
+                          f"({names}); refusing to pick one")
+        artifact = artifacts[0]
+        manifest, _ = self.read_manifest(directory)
+        named = manifest.get("artifact")
+        if named and named != artifact.name:
+            return None, (f"{MANIFEST_NAME} names artifact {named!r} but the "
+                          f"directory holds {artifact.name!r}")
+        sidecar = Path(str(artifact) + CHECKSUM_SUFFIX)
+        checksum = None
+        if sidecar.is_file():
+            parts = sidecar.read_text(encoding="utf-8").split()
+            checksum = parts[0] if parts else None
+        return BackupArtifact(directory=directory, artifact=artifact,
+                              checksum=checksum, manifest=manifest), None
+
     def list_backups(self) -> List[BackupArtifact]:
-        """All known backups, newest first."""
+        """All usable backups, newest first.
+
+        A directory that does not hold exactly one artifact (or whose
+        manifest names a different artifact) is not a backup: it is
+        reported by :meth:`problems` instead of being silently reduced to
+        its first artifact.
+        """
         if not self.output_dir.is_dir():
             return []
         found: List[BackupArtifact] = []
-        for directory in sorted(self.output_dir.iterdir(), reverse=True):
+        for directory in sorted(self.output_dir.iterdir()):
             if not directory.is_dir():
                 continue
-            artifacts = sorted(directory.glob("*.zip")) + sorted(directory.glob("*.dump"))
-            if not artifacts:
-                continue
-            artifact = artifacts[0]
-            manifest: Dict[str, Any] = {}
-            manifest_path = directory / MANIFEST_NAME
-            if manifest_path.is_file():
-                try:
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
-                    manifest = {}
-            checksum = None
-            sidecar = Path(str(artifact) + CHECKSUM_SUFFIX)
-            if sidecar.is_file():
-                checksum = sidecar.read_text(encoding="utf-8").split()[0]
-            found.append(BackupArtifact(directory=directory, artifact=artifact,
-                                       checksum=checksum, manifest=manifest))
+            backup, reason = self._inspect_directory(directory)
+            if backup is not None and reason is None:
+                found.append(backup)
+        found.sort(key=self._recency, reverse=True)
         return found
+
+    def problems(self) -> List[Dict[str, str]]:
+        """Directories that look like backups but are not usable ones."""
+        if not self.output_dir.is_dir():
+            return []
+        reported: List[Dict[str, str]] = []
+        for directory in sorted(self.output_dir.iterdir()):
+            if not directory.is_dir():
+                continue
+            _, reason = self._inspect_directory(directory)
+            if reason:
+                reported.append({"directory": str(directory), "reason": reason})
+        return reported
+
+    @staticmethod
+    def _recency(backup: BackupArtifact) -> Tuple[str, float, str]:
+        """Sort key: manifest creation time, then mtime, then directory name.
+
+        Backup ids are UUIDs, so the directory name no longer encodes the
+        creation order.
+        """
+        created = str(backup.manifest.get("created_at", ""))
+        try:
+            mtime = backup.directory.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        return (created, mtime, backup.directory.name)
 
     def inspect(self, target: Path) -> Dict[str, Any]:
         """Describe one backup artifact and its manifest."""
         directory = target if target.is_dir() else target.parent
-        artifacts = sorted(directory.glob("*.zip")) + sorted(directory.glob("*.dump"))
-        if not artifacts:
+        backup, reason = self._inspect_directory(directory)
+        if reason:
+            raise BackupError(f"cannot inspect {directory}: {reason}")
+        if backup is None:
             raise FileNotFoundError(f"no backup artifact in {directory}")
-        artifact = artifacts[0]
-        manifest: Dict[str, Any] = {}
-        manifest_path = directory / MANIFEST_NAME
-        if manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        sidecar = Path(str(artifact) + CHECKSUM_SUFFIX)
-        checksum = sidecar.read_text(encoding="utf-8").split()[0] if sidecar.is_file() else None
+        artifact = backup.artifact
         return {
             "artifact": str(artifact),
             "size_bytes": artifact.stat().st_size,
-            "checksum_recorded": checksum,
-            "manifest": manifest,
+            "checksum_recorded": backup.checksum,
+            "manifest": backup.manifest,
         }
 
     # ── retention ────────────────────────────────────────────────────────
-    def apply_retention(self, keep: int) -> Dict[str, Any]:
-        """Delete all but the newest *keep* backups. Never touches the newest."""
+    def retention_plan(self, keep: int) -> Dict[str, Any]:
+        """What :meth:`apply_retention` would do, without deleting anything.
+
+        Backups whose manifest says ``restore_verified`` are protected: a
+        backup that has proven it restores is a recovery point, not garbage.
+        """
         if keep < 1:
             raise ValueError("keep must be >= 1 (refusing to delete every backup)")
         backups = self.list_backups()
+        candidates = backups[keep:]
+        protected = [b for b in candidates if b.restore_verified]
+        removable = [b for b in candidates if not b.restore_verified]
+        return {
+            "total": len(backups),
+            "keep": keep,
+            "candidates": candidates,
+            "removable": removable,
+            "protected": protected,
+        }
+
+    def apply_retention(self, keep: int) -> Dict[str, Any]:
+        """Delete all but the newest *keep* backups. Never touches the newest.
+
+        Backups with ``restore_verified: true`` are never deleted, even when
+        they fall outside the newest *keep*.
+        """
+        plan = self.retention_plan(keep)
         removed: List[str] = []
-        for backup in backups[keep:]:
+        for backup in plan["removable"]:
             shutil.rmtree(backup.directory, ignore_errors=True)
             removed.append(str(backup.directory))
-        return {"kept": min(len(backups), keep), "removed": removed,
-                "total_before": len(backups)}
+        return {"kept": plan["total"] - len(removed), "removed": removed,
+                "protected": [str(b.directory) for b in plan["protected"]],
+                "total_before": plan["total"]}
 
     # ── export ───────────────────────────────────────────────────────────
     def export(self, target: Path, backup: Path) -> Path:
@@ -316,9 +477,13 @@ class BackupManager:
 
 
 __all__ = [
-    "BackupManager",
-    "BackupArtifact",
-    "DatabaseAdapter",
     "ARTIFACT_NAME",
+    "BACKUP_VERSION",
+    "BackupArtifact",
+    "BackupError",
+    "BackupManager",
+    "ContainerResolutionError",
+    "DatabaseAdapter",
     "MANIFEST_NAME",
+    "SUPPORTED_BACKUP_VERSIONS",
 ]

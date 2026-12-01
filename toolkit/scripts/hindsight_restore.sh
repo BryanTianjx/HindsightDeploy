@@ -37,13 +37,32 @@ done
 
 if [[ -d "$TARGET" ]]; then
   DIR="$TARGET"
-  ARTIFACT="$(find "$DIR" -maxdepth 1 -type f \( -name '*.zip' -o -name '*.dump' \) | head -1)"
-  [[ -n "$ARTIFACT" ]] || { echo "No backup artifact found in $DIR" >&2; exit 1; }
+  # A backup directory holds exactly ONE artifact. `head -1` would silently
+  # pick the first of several, which is how the wrong data gets restored.
+  mapfile -t ARTIFACTS < <(find "$DIR" -maxdepth 1 -type f \( -name '*.zip' -o -name '*.dump' \) | sort)
+  if [[ "${#ARTIFACTS[@]}" -eq 0 ]]; then
+    echo "No backup artifact found in $DIR" >&2; exit 1
+  fi
+  if [[ "${#ARTIFACTS[@]}" -gt 1 ]]; then
+    echo "Ambiguous backup directory $DIR holds ${#ARTIFACTS[@]} artifacts:" >&2
+    printf '  %s\n' "${ARTIFACTS[@]}" >&2
+    echo "A backup directory must hold exactly one artifact." >&2
+    exit 1
+  fi
+  ARTIFACT="${ARTIFACTS[0]}"
   MANIFEST="$DIR/manifest.json"
 else
   ARTIFACT="$TARGET"
   DIR="$(dirname "$ARTIFACT")"
   MANIFEST="$DIR/manifest.json"
+  # Even for an explicit file, the directory must not hold a second artifact.
+  mapfile -t SIBLINGS < <(find "$DIR" -maxdepth 1 -type f \( -name '*.zip' -o -name '*.dump' \) | sort)
+  if [[ "${#SIBLINGS[@]}" -gt 1 ]]; then
+    echo "Ambiguous backup directory $DIR holds ${#SIBLINGS[@]} artifacts:" >&2
+    printf '  %s\n' "${SIBLINGS[@]}" >&2
+    echo "A backup directory must hold exactly one artifact." >&2
+    exit 1
+  fi
 fi
 [[ -f "$ARTIFACT" ]] || { echo "Artifact not found: $ARTIFACT" >&2; exit 1; }
 
@@ -51,9 +70,12 @@ REPORT="$ARTIFACT.restore-report.json"
 
 echo "==> Verifying artifact: $ARTIFACT"
 
-# ── 1. Checksum ─────────────────────────────────────────────────────────
+# ── 1. Checksum (fail closed: a missing sidecar is a failed backup) ──────
 SHA_FILE="$ARTIFACT.sha256"
-if [[ -f "$SHA_FILE" ]]; then
+if [[ ! -f "$SHA_FILE" ]]; then
+  echo "    ✗ no .sha256 sidecar next to $ARTIFACT" >&2
+  CHECKSUM_OK=false
+else
   EXPECTED="$(cut -d' ' -f1 < "$SHA_FILE")"
   ACTUAL="$(sha256sum "$ARTIFACT" | cut -d' ' -f1)"
   if [[ "$EXPECTED" != "$ACTUAL" ]]; then
@@ -62,18 +84,27 @@ if [[ -f "$SHA_FILE" ]]; then
   fi
   echo "    ✓ checksum matches ($ACTUAL)"
   CHECKSUM_OK=true
-else
-  echo "    ⚠ no .sha256 sidecar; skipping checksum verification" >&2
-  CHECKSUM_OK=false
 fi
 
-# ── 2. Manifest ────────────────────────────────────────────────────────
+# ── 2. Manifest (must exist and be valid JSON) ─────────────────────────
 if [[ -f "$MANIFEST" ]]; then
-  echo "    ✓ manifest present"
-  MANIFEST_OK=true
+  if ! python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$MANIFEST" 2>/dev/null; then
+    echo "    ✗ manifest is not valid JSON: $MANIFEST" >&2
+    MANIFEST_OK=false
+  else
+    echo "    ✓ manifest present and valid"
+    MANIFEST_OK=true
+  fi
 else
-  echo "    ⚠ no manifest.json"
+  echo "    ✗ no manifest.json" >&2
   MANIFEST_OK=false
+fi
+
+# The restore path is destructive: refuse to proceed on a backup that does
+# not pass every gate.
+if [[ "$CHECKSUM_OK" != true || "$MANIFEST_OK" != true ]]; then
+  echo "    ✗ refusing to restore: the backup did not pass verification" >&2
+  exit 1
 fi
 
 # ── 3. Restore drill (optional) ─────────────────────────────────────────

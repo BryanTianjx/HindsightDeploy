@@ -23,6 +23,12 @@ jobs:
           hindsight-deploy --help
           hindsight-deploy --mode production --help
           hindsight-memory --help
+      - name: Lint with ruff
+        # The rule set is pinned in ruff.toml at the repository root. Without
+        # that pin, ruff's default set widens between releases and the gate
+        # fails on pre-existing style instead of on new defects.
+        run: |
+          ruff check toolkit tests
       - name: Check shell syntax
         run: |
           bash -n deploy/scripts/deploy.sh

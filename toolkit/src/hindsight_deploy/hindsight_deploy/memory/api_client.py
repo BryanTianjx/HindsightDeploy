@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -192,13 +193,136 @@ class HindsightClient:
         return self._request("POST", self._bank_path(bank_id, "/memories/recall"),
                              {"query": query, "budget": budget}, timeout=180)
 
+    def recall_timed(self, bank_id: str, query: str, budget: str = "mid") -> Dict[str, Any]:
+        """Recall plus the client-side wall-clock latency of the call.
+
+        The upstream ``/memories/recall`` response does not carry a duration
+        (its ``trace`` is null unless the server is started with tracing on),
+        so the latency is measured here and returned under ``client_latency``
+        next to the raw response. The server-side view is the Prometheus
+        histogram, read via :func:`hindsight_deploy.ops.metrics.recall_latency`.
+        """
+        started = time.monotonic()
+        response = self.recall(bank_id, query, budget=budget)
+        elapsed = time.monotonic() - started
+        result: Dict[str, Any] = dict(response) if isinstance(response, dict) else {"response": response}
+        result["client_latency"] = {
+            "seconds": round(elapsed, 4),
+            "budget": budget,
+            "source": "client-side wall clock around POST /memories/recall",
+        }
+        return result
+
+    # ── P2-8: token consumption and LLM call latency ─────────────────────
+    def llm_requests(self, bank_id: str, limit: int = 50, offset: int = 0,
+                     operation: Optional[str] = None, scope: Optional[str] = None,
+                     status: Optional[str] = None) -> Dict[str, Any]:
+        """Raw LLM request records (token counts, durations) for one bank.
+
+        The upstream exposes this via the ``llm_trace`` feature
+        (``/v1/{tenant}/banks/{bank_id}/llm-requests``). Each entry carries
+        ``duration_ms``, ``input_tokens``, ``output_tokens``,
+        ``cached_tokens``, ``thoughts_tokens`` and ``total_tokens``.
+
+        If the upstream has tracing disabled the endpoint answers 404 and
+        :class:`HindsightAPIError` is raised — callers should treat that as
+        "not exposed", not as a failure.
+        """
+        query = f"limit={limit}&offset={offset}"
+        for key, value in (("operation", operation), ("scope", scope), ("status", status)):
+            if value:
+                query += f"&{key}={urllib.parse.quote(str(value))}"
+        return self._request("GET", self._bank_path(bank_id, f"/llm-requests?{query}"))
+
+    def llm_request_stats(self, bank_id: str, period: str = "7d",
+                          split_by: Optional[str] = None) -> Dict[str, Any]:
+        """Aggregated LLM token totals for one bank over a time period."""
+        query = f"period={urllib.parse.quote(period)}"
+        if split_by:
+            query += f"&split_by={urllib.parse.quote(split_by)}"
+        return self._request("GET", self._bank_path(bank_id, f"/llm-requests/stats?{query}"))
+
+    def token_usage(self, bank_id: str, period: str = "7d") -> Dict[str, Any]:
+        """Token consumption for one bank, aggregated over ``period``.
+
+        Returns a dict with the total input/output/cached/thoughts tokens
+        and the number of buckets. When the upstream does not expose the
+        trace, the method reports ``available: False`` with the reason
+        instead of inventing numbers.
+        """
+        try:
+            stats = self.llm_request_stats(bank_id, period=period)
+        except HindsightAPIError as exc:
+            if exc.status_code == 404:
+                return {
+                    "available": False,
+                    "reason": "上游未暴露 llm-requests 端点（llm_trace 特性未启用），无法采集 token 用量",
+                    "source": "GET /v1/{tenant}/banks/{bank_id}/llm-requests/stats",
+                }
+            raise
+        totals = {"input": 0, "output": 0, "cached": 0, "thoughts": 0, "total": 0}
+        buckets = stats.get("buckets") if isinstance(stats, dict) else None
+        for bucket in buckets or []:
+            tokens = bucket.get("tokens") or {}
+            for key in totals:
+                value = tokens.get(key)
+                if isinstance(value, (int, float)):
+                    totals[key] += int(value)
+        return {
+            "available": bool(buckets),
+            "reason": "" if buckets else "上游返回的 stats 中没有 token 桶，无法采集",
+            "source": "GET /v1/{tenant}/banks/{bank_id}/llm-requests/stats",
+            "period": period,
+            "totals": totals,
+            "buckets": len(buckets or []),
+        }
+
+    def recall_latency(self, bank_id: str, limit: int = 50) -> Dict[str, Any]:
+        """LLM-side latency of the recall operations of one bank.
+
+        The recall request itself is timed by :meth:`recall_timed`; this
+        method reports the *upstream* view: the duration of the LLM calls
+        that the server made while serving recalls, taken from the trace
+        records. Reranking latency is CPU-side and shows up in the
+        Prometheus ``hindsight_recall_phase_duration_seconds`` histogram
+        rather than here.
+        """
+        try:
+            entries = self.llm_requests(bank_id, limit=limit, operation="recall")
+        except HindsightAPIError as exc:
+            if exc.status_code == 404:
+                return {
+                    "available": False,
+                    "reason": "上游未暴露 llm-requests 端点（llm_trace 特性未启用），无法采集 recall 延迟",
+                    "source": "GET /v1/{tenant}/banks/{bank_id}/llm-requests",
+                }
+            raise
+        items = entries.get("items") if isinstance(entries, dict) else None
+        durations = [i.get("duration_ms") for i in (items or [])
+                     if isinstance(i.get("duration_ms"), (int, float))]
+        if not durations:
+            return {
+                "available": False,
+                "reason": "上游 trace 中没有 recall 记录的耗时字段，无法采集 recall 延迟",
+                "source": "GET /v1/{tenant}/banks/{bank_id}/llm-requests",
+                "records": len(items or []),
+            }
+        ordered = sorted(durations)
+        return {
+            "available": True,
+            "source": "GET /v1/{tenant}/banks/{bank_id}/llm-requests?operation=recall",
+            "records": len(durations),
+            "mean_ms": round(sum(durations) / len(durations), 2),
+            "p50_ms": ordered[len(ordered) // 2],
+            "max_ms": ordered[-1],
+        }
+
     def operation(self, bank_id: str, operation_id: str) -> Dict[str, Any]:
         operation = urllib.parse.quote(operation_id, safe="")
         return self._request("GET", self._bank_path(bank_id, f"/operations/{operation}"))
 
     def wait_operation(self, bank_id: str, operation_id: str, poll_seconds: float = 15,
                        max_seconds: float = 1800) -> Dict[str, Any]:
-        import time
         deadline = time.monotonic() + max_seconds
         last: Dict[str, Any] = {}
         while time.monotonic() < deadline:

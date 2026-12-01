@@ -8,9 +8,9 @@
 #
 # Usage: hindsight_backup_cron.sh [--mode basic|production] [--output DIR]
 #
-# Writes:  <output>/<timestamp>/hindsight-backup.zip
-#          <output>/<timestamp>/manifest.json
-#          <output>/<timestamp>/hindsight-backup.zip.sha256
+# Writes:  <output>/<timestamp>-<uuid>/hindsight-backup.zip
+#          <output>/<timestamp>-<uuid>/manifest.json
+#          <output>/<timestamp>-<uuid>/hindsight-backup.zip.sha256
 #
 # Directory mode 0700, files 0600: backups contain full personal memory and
 # project data, so access must not depend on the process umask.
@@ -39,20 +39,34 @@ ENV_FILE="$COMPOSE_DIR/.env"
 [[ -f "$COMPOSE_FILE" ]] || { echo "Compose file not found: $COMPOSE_FILE" >&2; exit 1; }
 
 # ── Locate the running Hindsight container for this profile ──────────────
-container=""
-if [[ "$MODE" == "production" ]]; then
-  container="hindsight-prod-app"
-else
-  container="hindsight-app"
-fi
-if ! docker inspect "$container" >/dev/null 2>&1; then
-  # Fall back to whatever the compose project reports.
-  container="$(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" ps -q hindsight 2>/dev/null | head -1 || true)"
-fi
-[[ -n "$container" ]] || { echo "No running Hindsight container found for mode=$MODE" >&2; exit 1; }
+# Discovery is scoped to the compose SERVICE of the compose PROJECT: a
+# `docker ps --filter name=hindsight` substring match also hits the llama.cpp
+# sidecar (hindsight-llama), and backing up the model sidecar is wrong.
+# Fail closed: no container, or an ambiguous one, is an error.
+PROJECT="hindsight"
+[[ "$MODE" == "production" ]] && PROJECT="hindsight-prod"
 
+container="$(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" -p "$PROJECT" \
+              ps -q hindsight 2>/dev/null | grep -v '^[[:space:]]*$' || true)"
+container_count="$(printf '%s\n' "$container" | grep -c . || true)"
+if [[ "$container_count" -eq 0 ]]; then
+  echo "No running Hindsight container (compose service 'hindsight', project $PROJECT)" >&2
+  exit 1
+fi
+if [[ "$container_count" -gt 1 ]]; then
+  echo "Ambiguous: compose service 'hindsight' resolves to $container_count containers:" >&2
+  printf '  %s\n' $container >&2
+  exit 1
+fi
+container="$(printf '%s\n' "$container" | head -1)"
+
+# The backup id carries a UUID: a second-resolution timestamp alone can
+# collide, and a collision would overwrite an existing backup.
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-DEST_DIR="$OUTPUT/$STAMP"
+UUID="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$(date +%s%N)")"
+BACKUP_ID="${STAMP}-${UUID}"
+DEST_DIR="$OUTPUT/$BACKUP_ID"
+[[ -e "$DEST_DIR" ]] && { echo "Refusing to overwrite existing backup: $DEST_DIR" >&2; exit 1; }
 mkdir -p "$DEST_DIR"
 chmod 700 "$OUTPUT" 2>/dev/null || true
 chmod 700 "$DEST_DIR"
@@ -101,6 +115,7 @@ HINDSIGHT_VERSION="$(docker exec "$container" python3 -c \
 cat > "$DEST_DIR/manifest.json" <<JSON
 {
   "backup_version": "1.0",
+  "backup_id": "$BACKUP_ID",
   "deployment_mode": "$MODE",
   "hindsight_version": "$HINDSIGHT_VERSION",
   "image_reference": "$IMAGE_REF",
