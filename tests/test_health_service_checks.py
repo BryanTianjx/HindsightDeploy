@@ -69,11 +69,24 @@ class FakeDocker:
         if not spec:
             # Compose prints nothing for a service without a container.
             return subprocess.CompletedProcess(argv, 0, "", "")
+        if isinstance(spec, list):
+            # A service scaled to several containers: compose prints one id
+            # per line.
+            return subprocess.CompletedProcess(
+                argv, 0, "".join(s["id"] + "\n" for s in spec))
         return subprocess.CompletedProcess(argv, 0, spec["id"] + "\n", "")
+
+    def compose_ps_argvs(self):
+        """Every `docker compose ... ps ...` argv that was issued."""
+        return [c for c in self.calls if len(c) >= 3
+                and c[0] == "docker" and c[1] == "compose" and "ps" in c]
 
     def _inspect(self, argv):
         container_id = argv[-1]
+        specs = []
         for spec in self.containers.values():
+            specs.extend(spec if isinstance(spec, list) else [spec])
+        for spec in specs:
             if spec.get("id") == container_id:
                 state = {"Status": spec.get("state", "running")}
                 if spec.get("health"):
@@ -543,3 +556,78 @@ def test_cli_fails_when_a_required_service_is_missing(monkeypatch):
     assert result.exit_code == 1
     assert "service:hindsight" in result.output
     assert "missing" in result.output
+
+
+# ── the probe query itself is shared with the backup subsystem ──────────
+
+
+def test_compose_probe_includes_stopped_containers(monkeypatch):
+    """`ps -q --all` — a stopped container must still be discoverable.
+
+    Without `--all`, compose lists only running containers, so a service
+    that crashed would be reported as "missing" instead of "stopped", and
+    the two would be indistinguishable.
+    """
+    docker = install_docker(monkeypatch, FakeDocker({
+        "hindsight": {"id": "cid-app", "state": "running", "health": "healthy"},
+    }))
+    monitor("basic").run()
+    ps_argvs = docker.compose_ps_argvs()
+    assert ps_argvs, "no compose ps call was issued"
+    for argv in ps_argvs:
+        assert "--all" in argv, f"--all missing from {argv}"
+
+
+def test_running_container_wins_over_a_stale_stopped_one(monkeypatch):
+    """A leftover exited container must not shadow the live one.
+
+    After a recreate the old container can still sit in the project. With
+    `--all` compose returns both, and taking the first id would report a
+    healthy service as stopped.
+    """
+    install_docker(monkeypatch, FakeDocker({
+        "hindsight": [
+            {"id": "cid-stale", "state": "exited", "health": ""},
+            {"id": "cid-live", "state": "running", "health": "healthy"},
+        ],
+    }))
+    probes, _ = monitor("basic")._probe_services()
+    probe = next(p for p in probes if p.spec.name == "hindsight")
+    assert probe.state.container_id == "cid-live"
+    assert probe.state.state == "running"
+    assert probe.state.health == "healthy"
+
+
+def test_stale_container_first_does_not_win(monkeypatch):
+    """The order compose returns the ids in must not decide the winner."""
+    install_docker(monkeypatch, FakeDocker({
+        "hindsight": [
+            {"id": "cid-live", "state": "running", "health": "healthy"},
+            {"id": "cid-stale", "state": "exited", "health": ""},
+        ],
+    }))
+    probes, _ = monitor("basic")._probe_services()
+    probe = next(p for p in probes if p.spec.name == "hindsight")
+    assert probe.state.container_id == "cid-live"
+
+
+def test_unreadable_container_is_only_a_last_resort(monkeypatch):
+    """A container whose state cannot be read never outranks a live one."""
+    docker = install_docker(monkeypatch, FakeDocker({
+        "hindsight": [
+            {"id": "cid-ghost", "state": "running", "health": "healthy"},
+            {"id": "cid-live", "state": "running", "health": "healthy"},
+        ],
+    }))
+    # Make the first id uninspectable: compose returns it, inspect fails.
+    original_inspect = docker._inspect
+
+    def flaky_inspect(argv):
+        if argv[-1] == "cid-ghost":
+            return subprocess.CompletedProcess(argv, 1, "", "no such object")
+        return original_inspect(argv)
+
+    docker._inspect = flaky_inspect
+    probes, _ = monitor("basic")._probe_services()
+    probe = next(p for p in probes if p.spec.name == "hindsight")
+    assert probe.state.container_id == "cid-live"
