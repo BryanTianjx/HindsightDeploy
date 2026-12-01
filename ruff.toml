@@ -1,0 +1,52 @@
+# Ruff configuration for hindsight-deploy.
+#
+# Why this file exists: ruff's default rule set grows between releases, so a
+# bare `ruff check` produced a different number of findings every time the
+# dependency was refreshed (291 findings on ruff 0.17.6 at the time of
+# writing, mostly typing modernisation noise). That makes a lint gate
+# meaningless — it fails on pre-existing style and nobody can tell whether a
+# change introduced a *new* defect.
+#
+# The rule set below is pinned deliberately:
+#   * F      — real correctness problems (unused names, undefined names,
+#              f-strings without placeholders). Always on.
+#   * E9     — the pycodestyle errors that catch genuine mistakes (syntax,
+#              indentation) without flagging the codebase's compact style.
+#   * B      — bugbear: real footguns.
+#
+# Deliberately NOT enabled:
+#   * UP (pyupgrade) — 166 findings, almost all `Dict`/`Optional` typing
+#     modernisation. Pure churn on a codebase that deliberately uses the
+#     `typing` spellings; it would bury the findings that matter.
+#   * E7 (including E701/E702) — the compact one-line style used throughout
+#     this codebase. Reformatting it is churn, not a defect fix.
+#   * SIM — 6 findings, all "use contextlib.suppress instead of
+#     try/except/pass". Stylistic preference; the explicit form is more
+#     readable in the ops layer, where each except documents what is
+#     tolerated and why.
+#   * B008 — 23 findings, all `typer.Option(...)` in default arguments.
+#     That is the documented Typer idiom, not a defect.
+#   * PLW1510 — `subprocess.run` without `check=`. The ops layer checks
+#     return codes explicitly and reports the failure in its own error
+#     message, which is more informative than a raised exception.
+#
+# When a new rule set is adopted, raise the bar in one commit with the
+# mechanical fixes alongside it, not gradually while features are in flight.
+
+target-version = "py312"
+
+[lint]
+select = ["F", "E9", "B"]
+ignore = [
+    # Typer's documented idiom: the default value IS the Option declaration.
+    "B008",
+    # The ops layer inspects returncode and raises a domain error with
+    # context; `check=True` would lose that message.
+    "PLW1510",
+    # Deliberate: the client adapter reports a verbatim probe error.
+    "BLE001",
+]
+
+[lint.per-file-ignores]
+# Test modules import helpers to assert they are importable.
+"tests/*" = ["F401"]

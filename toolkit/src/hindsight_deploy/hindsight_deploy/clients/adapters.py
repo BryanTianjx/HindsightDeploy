@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -176,7 +176,7 @@ class CursorAdapter(ClientAdapter):
         server_name = options.get("server_name", "hindsight")
         data: Dict[str, Any] = {}
         if path.is_file():
-            backup = self._backup(path)
+            self._backup(path)
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
@@ -236,7 +236,7 @@ class CodexAdapter(ClientAdapter):
             f'url = "{api_url.rstrip("/")}/mcp/"\n'
         )
         if path.is_file():
-            backup = self._backup(path)
+            self._backup(path)
             existing = path.read_text(encoding="utf-8")
             if f"[mcp_servers.{server_name}]" in existing:
                 existing = existing.split(f"[mcp_servers.{server_name}]")[0].rstrip()

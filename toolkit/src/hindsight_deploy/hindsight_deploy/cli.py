@@ -28,7 +28,6 @@ from pathlib import Path
 
 import typer
 
-from . import __version__
 from .app import get_compose_file, get_project_name, settings
 
 app = typer.Typer(help="Hindsight External Deployment & Operations Toolkit")
@@ -87,6 +86,18 @@ def _compose_context() -> tuple:
     return get_compose_file(settings.mode), get_project_name(settings.mode)
 
 
+def _backup_context(mode: str | None = None) -> tuple:
+    """Return (compose_file, project_name, env_file) for a backup command.
+
+    The backup/restore commands all resolve their container through the
+    compose project, so every one of them needs the same triple.
+    """
+    mode = mode or settings.mode
+    compose_file = get_compose_file(mode)
+    project_name = get_project_name(mode)
+    return compose_file, project_name, compose_file.parent / ".env"
+
+
 # ──────────────────────────────────────────────────────────────────────
 # infrastructure commands
 # ──────────────────────────────────────────────────────────────────────
@@ -96,7 +107,6 @@ def check():
     """检查环境和前置条件。"""
     from .infrastructure.command import (
         compose_config_cmd,
-        docker_compose_cmd,
         run_cmd,
     )
 
@@ -187,10 +197,10 @@ def health(
 ) -> None:
     """健康检查：容器、API、数据库、版本（可选 LLM 推理链路）。
 
-    不再只统计"运行中的容器"：同时检查服务是否 unhealthy、数据库是否
-    connected、运行版本，并对 unhealthy / 缺失服务给出明确失败原因。
+    不再只统计"运行中的容器"：按 Compose 服务清单逐个核对每个必需服务，
+    并分别报告启动状态、健康状态与依赖状态；缺失 / 停止 / unhealthy 的
+    服务都会给出明确失败原因。
     """
-    from .memory.api_client import HindsightAPIError
     from .ops.health import HealthMonitor
 
     typer.echo("⏳ 正在进行健康检查...")
@@ -226,20 +236,21 @@ def backup(
     """
     from .ops.backup import BackupManager
 
-    compose_file, _ = _compose_context()
+    compose_file, project_name = _compose_context()
     env_file = compose_file.parent / ".env"
     manager = BackupManager(
         output_dir=output or settings.backup_dir,
         mode=settings.mode,
         compose_file=compose_file,
         env_file=env_file,
+        project_name=project_name,
     )
     typer.echo("💾 执行备份...")
     try:
         artifact = manager.create(label=label)
     except (RuntimeError, OSError) as exc:
         typer.echo(f"✗ 备份失败: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
     typer.echo(f"  ✓ 备份文件: {artifact.artifact}")
     typer.echo(f"  ✓ SHA-256: {artifact.checksum}")
     typer.echo(f"  ✓ 方法: {artifact.manifest.get('backup_method')}")
@@ -257,8 +268,13 @@ def backup_list(
     """列出所有备份（新 → 旧）。"""
     from .ops.backup import BackupManager
 
-    manager = BackupManager(output_dir=output or settings.backup_dir, mode=settings.mode)
+    compose_file, project_name, env_file = _backup_context()
+    manager = BackupManager(output_dir=output or settings.backup_dir,
+                            mode=settings.mode, compose_file=compose_file,
+                            env_file=env_file, project_name=project_name)
     backups = manager.list_backups()
+    for problem in manager.problems():
+        typer.echo(f"  ⚠ 跳过 {problem['directory']}: {problem['reason']}")
     if not backups:
         typer.echo("没有找到备份。")
         return
@@ -275,14 +291,16 @@ def backup_inspect(
     target: Path = typer.Argument(..., help="备份目录或文件"),
 ) -> None:
     """查看备份详情（manifest + 校验和）。"""
-    from .ops.backup import BackupManager
+    from .ops.backup import BackupError, BackupManager
 
-    manager = BackupManager(mode=settings.mode)
+    compose_file, project_name, env_file = _backup_context()
+    manager = BackupManager(mode=settings.mode, compose_file=compose_file,
+                            env_file=env_file, project_name=project_name)
     try:
         info = manager.inspect(target)
-    except (FileNotFoundError, OSError) as exc:
+    except (BackupError, FileNotFoundError, OSError) as exc:
         typer.echo(f"✗ {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
     typer.echo(json.dumps(info, indent=2, ensure_ascii=False))
 
 
@@ -293,12 +311,14 @@ def backup_verify(
     """校验备份完整性（SHA-256 + manifest）。"""
     from .ops.restore import RestoreManager
 
-    manager = RestoreManager(settings.mode)
+    compose_file, project_name, env_file = _backup_context()
+    manager = RestoreManager(settings.mode, compose_file=compose_file,
+                              env_file=env_file, project_name=project_name)
     try:
         result = manager.verify(target)
     except Exception as exc:  # noqa: BLE001 - report any failure verbatim
         typer.echo(f"✗ 校验失败: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
     if not result.get("checksum_ok"):
         raise typer.Exit(1)
@@ -316,16 +336,20 @@ def backup_restore(
     """
     from .ops.restore import RestoreError, RestoreManager
 
-    manager = RestoreManager(settings.mode)
+    compose_file, project_name, env_file = _backup_context()
+    manager = RestoreManager(settings.mode, compose_file=compose_file,
+                              env_file=env_file, project_name=project_name)
     if not yes:
         typer.confirm(
             f"恢复 {target} 会删除目标实例中的全部现有数据。继续？", abort=True
         )
     try:
-        result = manager.restore(target, container=container, yes=True)
+        # The CLI confirmation IS the authorisation: the manager still runs
+        # the full preflight gate and refuses an unusable backup.
+        result = manager.restore(target, container=container, yes=True, authorized=True)
     except RestoreError as exc:
         typer.echo(f"✗ 恢复失败: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
     typer.echo("✓ 恢复完成")
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
 
@@ -342,13 +366,15 @@ def backup_drill(
     """
     from .ops.restore import RestoreError, RestoreManager
 
-    manager = RestoreManager(settings.mode)
+    compose_file, project_name, env_file = _backup_context()
+    manager = RestoreManager(settings.mode, compose_file=compose_file,
+                              env_file=env_file, project_name=project_name)
     typer.echo("🔬 开始恢复演练（一次性容器，不影响生产实例）...")
     try:
         report = manager.drill(target, container_name=container, keep=keep)
     except RestoreError as exc:
         typer.echo(f"✗ 演练失败: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
     path = manager.write_report(report, target)
     typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
     typer.echo(f"  证据: {path}")
@@ -362,22 +388,34 @@ def backup_retention(
     output: Path = typer.Option(None, "--output", help="备份目录"),
     apply: bool = typer.Option(False, "--apply", help="真正删除（默认只报告）"),
 ) -> None:
-    """备份保留策略：只保留最新 N 个。默认仅报告，不删除。"""
+    """备份保留策略：只保留最新 N 个。默认仅报告，不删除。
+
+    已通过恢复验证的备份（manifest.restore_verified=true）受保护，永不删除。
+    """
     from .ops.backup import BackupManager
 
-    manager = BackupManager(output_dir=output or settings.backup_dir, mode=settings.mode)
-    backups = manager.list_backups()
-    stale = backups[keep:] if len(backups) > keep else []
+    compose_file, project_name, env_file = _backup_context()
+    manager = BackupManager(output_dir=output or settings.backup_dir,
+                            mode=settings.mode, compose_file=compose_file,
+                            env_file=env_file, project_name=project_name)
+    plan = manager.retention_plan(keep)
     if not apply:
-        typer.echo(f"共 {len(backups)} 个备份；保留最新 {keep} 个将删除 {len(stale)} 个：")
-        for item in stale:
+        typer.echo(f"共 {plan['total']} 个备份；保留最新 {keep} 个将删除 "
+                   f"{len(plan['removable'])} 个：")
+        for item in plan["removable"]:
             typer.echo(f"  - {item.directory}")
+        if plan["protected"]:
+            typer.echo(f"受保护（已验证恢复，不会删除）{len(plan['protected'])} 个：")
+            for item in plan["protected"]:
+                typer.echo(f"  - {item.directory}")
         typer.echo("（未删除；加 --apply 执行）")
         return
     result = manager.apply_retention(keep)
     typer.echo(f"✓ 保留 {result['kept']} 个，删除 {len(result['removed'])} 个")
     for path in result["removed"]:
         typer.echo(f"  - {path}")
+    for path in result.get("protected", []):
+        typer.echo(f"  受保护（已验证恢复）: {path}")
 
 
 @app.command("backup-export")
@@ -388,12 +426,14 @@ def backup_export(
     """导出备份（含 artifact + sha256 + manifest）到指定位置。"""
     from .ops.backup import BackupManager
 
-    manager = BackupManager(mode=settings.mode)
+    compose_file, project_name, env_file = _backup_context()
+    manager = BackupManager(mode=settings.mode, compose_file=compose_file,
+                            env_file=env_file, project_name=project_name)
     try:
         path = manager.export(destination, target)
     except (FileNotFoundError, OSError) as exc:
         typer.echo(f"✗ 导出失败: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
     typer.echo(f"✓ 已导出到 {path.parent}")
 
 
@@ -422,60 +462,6 @@ def audit(
 
 
 @app.command()
-def metrics(
-    api_url: str = typer.Option(None, "--api-url", help="Hindsight API URL"),
-) -> None:
-    """查看服务端 Prometheus 指标摘要（可接入 Grafana）。"""
-    from .ops.metrics import MetricsAdapter
-
-    api_url = api_url or settings.api_url
-    summary = MetricsAdapter(api_url).summary()
-    if not summary.get("available"):
-        typer.echo(f"✗ 指标不可用: {summary.get('error')}")
-        raise typer.Exit(1)
-    typer.echo(f"指标族: {summary['families']}  样本: {summary['total_samples']}")
-    if not summary["metrics"]:
-        typer.echo("  (未匹配到已知指标族；原始端点 /metrics 可直接接入 Prometheus)")
-        return
-    for label, entry in summary["metrics"].items():
-        typer.echo(f"  {label} ({entry['metric']}): {len(entry['samples'])} 个样本")
-        for sample in entry["samples"][:5]:
-            typer.echo(f"      {sample['name']} {sample['labels']} = {sample['value']}")
-
-
-@app.command()
-def governance(
-    actor: str = typer.Option("", "--actor", help="调用者（用于评估写入策略）"),
-    content: str = typer.Option("", "--content", help="待写入内容（用于评估排除规则）"),
-    manifest_dir: Path = typer.Option(Path("memory-bank"), "--manifest-dir"),
-) -> None:
-    """Memory 治理策略报告：本地强制 vs 仅声明的字段边界。"""
-    from .memory.governance import GovernanceAdapter
-    from .memory.lifecycle import ManifestError, load_manifests
-
-    try:
-        banks = load_manifests(manifest_dir)
-    except ManifestError as exc:
-        typer.echo(f"✗ Manifest 校验失败: {exc}")
-        raise typer.Exit(1)
-    manifests = []
-    for bank in banks:
-        manifests.append({
-            "bank_id": bank.bank_id,
-            "ownership": bank.ownership,
-            "tags": bank.tags,
-        })
-    adapter = GovernanceAdapter.from_manifests(manifests)
-    report = adapter.report()
-    typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
-    if actor and content:
-        decision = adapter.check_write(banks[0].bank_id, actor, content)
-        typer.echo("")
-        typer.echo(f"写入评估 ({banks[0].bank_id}, actor={actor}): "
-                   f"{'允许' if decision.allowed else '拒绝'} — {decision.reason}")
-
-
-@app.command()
 def upgrade(
     image_tag: str = typer.Option(..., "--tag", help="目标 Hindsight 镜像 tag"),
     mode: str = typer.Option(None, "--mode", help="basic 或 production"),
@@ -490,7 +476,11 @@ def upgrade(
     from .ops.evidence import Evidence
 
     mode = mode or settings.mode
-    compose_file, _ = _compose_context()
+    # The compose file and project must follow the TARGET mode, not the
+    # session mode: `upgrade --mode production` in a basic session must
+    # resolve the production stack, not the basic one.
+    compose_file = get_compose_file(mode)
+    project_name = get_project_name(mode)
     env_file = compose_file.parent / ".env"
     if not env_file.is_file():
         typer.echo(f"✗ 缺少 {env_file}")
@@ -501,12 +491,13 @@ def upgrade(
     # 1. backup gate
     if not skip_backup:
         manager = BackupManager(output_dir=settings.backup_dir, mode=mode,
-                                compose_file=compose_file, env_file=env_file)
+                                compose_file=compose_file, env_file=env_file,
+                                project_name=project_name)
         try:
             artifact = manager.create(label=f"pre-upgrade-{image_tag}")
         except (RuntimeError, OSError) as exc:
             typer.echo(f"✗ 升级前备份失败，已中止: {exc}")
-            raise typer.Exit(1)
+            raise typer.Exit(1) from exc
         typer.echo(f"  ✓ 升级前备份: {artifact.artifact}")
     else:
         typer.echo("  ⚠ 跳过备份门禁 (--skip-backup)")
@@ -572,17 +563,42 @@ def validate(
     target: str = typer.Option("hermes", help="目标客户端: hermes, cursor, codex, mcp, all"),
     api_url: str = typer.Option(None, "--api-url", help="Hindsight API URL（默认按部署模式）"),
     bank_id: str = typer.Option(None, "--bank", help="用于测试的 Bank ID"),
-    skip_write_test: bool = typer.Option(False, "--skip-write-test", help="跳过写入探测"),
+    write_probe: bool = typer.Option(False, "--write-probe",
+                                     help="写入一条带 hindsight-deploy-probe 标签的探针记忆（会修改目标 Bank）"),
+    cleanup_probes: bool = typer.Option(False, "--cleanup-probes",
+                                        help="清理目标 Bank 中带 hindsight-deploy-probe 标签的探针记忆（软删除）"),
+    skip_write_test: bool = typer.Option(False, "--skip-write-test",
+                                          help="[兼容别名] 跳过写入探测（默认即为只读）"),
 ):
     """验证客户端接入。
 
     按目标客户端真正区分：读取该客户端自己的配置面（Hermes 的
     config.json / Cursor 的 mcp.json / Codex 的 config.toml），再跑完整链路
     Config → API Health → MCP Handshake → Tool Discovery → Bank Access →
-    Recall → Retain（CLI-01）。
+    Recall → Probe（CLI-01）。
+
+    默认 **只读**：不会向任何 Bank 写入探针记忆。写入探测必须显式加
+    ``--write-probe``，并可用 ``--cleanup-probes`` 回收（软删除，可恢复）。
     """
     from .clients import available_targets, validate_client
+    from .clients.validation import ProbeMode
     from .memory.api_client import HindsightAPIError
+
+    if write_probe and cleanup_probes:
+        typer.echo("✗ --write-probe 与 --cleanup-probes 不能同时使用")
+        raise typer.Exit(2)
+    if write_probe:
+        mode = ProbeMode.WRITE
+    elif cleanup_probes:
+        mode = ProbeMode.CLEANUP
+    else:
+        mode = ProbeMode.READ_ONLY
+    if skip_write_test and mode is ProbeMode.WRITE:
+        # The legacy flag always means "do not write the probe", so it wins
+        # over an explicit write request. It does not disable cleanup,
+        # which is a different operation.
+        typer.echo("  (--skip-write-test 已启用：探针模式降级为 read-only)")
+        mode = ProbeMode.READ_ONLY
 
     api_url = api_url or settings.api_url
     targets = available_targets() if target == "all" else [target.strip().lower()]
@@ -592,13 +608,15 @@ def validate(
         raise typer.Exit(2)
 
     typer.echo(f"🔐 验证 {target} 接入（API: {api_url}）...")
+    typer.echo(f"   探针模式: {mode.value}"
+               + ("（不写入任何数据）" if mode is ProbeMode.READ_ONLY else ""))
     all_ok = True
     reports = []
     for name in targets:
         typer.echo(f"\n── {name} ──")
         try:
             result = validate_client(name, api_url, bank_id=bank_id,
-                                     skip_write_test=skip_write_test)
+                                     probe_mode=mode)
         except HindsightAPIError as exc:
             typer.echo(f"  ✗ 初始化失败: {exc}")
             all_ok = False
@@ -648,10 +666,10 @@ def client_configure(
         adapter = get_adapter(target, api_url)
     except ValueError as exc:
         typer.echo(f"✗ {exc}")
-        raise typer.Exit(2)
+        raise typer.Exit(2) from exc
 
     if dry_run:
-        typer.echo(f"将要修改（--dry-run，未写入）:")
+        typer.echo("将要修改（--dry-run，未写入）:")
         for path in adapter.targets():
             typer.echo(f"  - {path.path}")
         return
@@ -660,7 +678,7 @@ def client_configure(
         result = adapter.configure(api_url, bank_id=bank_id)
     except (OSError, ValueError) as exc:
         typer.echo(f"✗ 配置失败: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
     typer.echo("✓ 配置完成:")
     for path in result.get("changed", []):
         typer.echo(f"  - {path}")
@@ -682,7 +700,7 @@ def banks_list():
         banks = client.list_banks()
     except HindsightAPIError as exc:
         typer.echo(f"✗ 无法读取 Bank 列表: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
 
     if not banks:
         typer.echo("服务端没有任何 Bank。")
@@ -712,7 +730,7 @@ def banks_init(
         typer.echo(f"✓ Bank initialized: {bank_id} ({purpose})")
     except HindsightAPIError as exc:
         typer.echo(f"✗ Bank 初始化失败: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
 
 
 @app.command()
@@ -731,7 +749,7 @@ def banks_validate(
         typer.echo(f"✓ Bank {bank_id} 有效（{count} 条事实）")
     except HindsightAPIError as exc:
         typer.echo(f"❌ Bank {bank_id} 校验失败: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
 
 
 @app.command()
@@ -751,7 +769,7 @@ def banks_permissions(
         client = _client()
     except HindsightAPIError as exc:
         typer.echo(f"✗ 无法连接服务端: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
 
     typer.echo(f"Permissions for bank {bank_id}:")
     for action in action_list:
@@ -833,7 +851,7 @@ def provision(
         banks = load_manifests()
     except ManifestError as exc:
         typer.echo(f"✗ Manifest 校验失败: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
     if not banks:
         typer.echo("✗ manifest 为空: 未找到 memory-bank/*/manifest.json")
         raise typer.Exit(1)
@@ -852,7 +870,7 @@ def provision(
                 typer.echo(f"  {action:6} {b.bank_id}")
         except HindsightAPIError as exc:
             typer.echo(f"  ✗ 服务端不可达: {exc}")
-            raise typer.Exit(1)
+            raise typer.Exit(1) from exc
         return
 
     try:
@@ -860,7 +878,7 @@ def provision(
         report = run_provision(client, banks, do_seed=seed)
     except HindsightAPIError as exc:
         typer.echo(f"✗ Provisioning 失败: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
 
     data = report.to_dict()
     summary = data["summary"]
@@ -889,7 +907,7 @@ def manifest():
         banks = load_manifests()
     except ManifestError as exc:
         typer.echo(f"✗ Manifest 校验失败: {exc}")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from exc
     typer.echo(f"memory-bank manifest ({len(banks)} 个 Bank):")
     for b in banks:
         typer.echo(f"  - {b.bank_id} (v{b.version})")

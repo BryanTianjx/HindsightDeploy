@@ -98,8 +98,13 @@ hindsight-deploy health --check-llm
 ```
 
 ```
-✓ docker: v29.9.3
-✓ containers: 1 service(s) up
+✓ docker: v29.10.1
+✓ containers: 1/1 required service(s) healthy
+✓ service:llama: optional (profile local-llm not enabled)
+✓ service:hindsight: hindsight: running; healthy
+✓ service:hindsight:startup: running
+✓ service:hindsight:health: healthy
+✓ service:hindsight:dependencies: no dependencies
 ✓ api: status=healthy
 ✓ database: database=connected
 ✓ version: api_version=1.3.0
@@ -276,11 +281,12 @@ hindsight-deploy --help
 
 | 命令 | 作用 |
 | --- | --- |
-| `validate --target <client>` | 接入全链路校验（见下） |
+| `validate --target <client>` | 接入全链路校验，**默认只读不写数据**（见下） |
 | `client-targets` | 列出各客户端配置面与当前状态（只读） |
 | `client-configure <client> [--dry-run]` | 把客户端指向本部署（自动备份 `.bak`） |
 
-另有 `hindsight-memory` 命令组：`validate` / `provision` / `drift` / `seed-status` / `report`。
+另有 `hindsight-memory` 命令组：`validate` / `provision` / `drift` / `seed-status` /
+`report` / `baseline`（硬件基线对照）/ `perf`（recall 延迟与 token 消耗采集）。
 
 ---
 
@@ -323,9 +329,18 @@ Hindsight 服务端**不执行**它们。`drift` 输出会显式区分 `server_m
 ### 幂等与并发
 
 - 重复执行不重复建 Bank、不重复导入种子（按模板 SHA-256 记录修订）。
-- 异步种子有完整状态机：`submitting → submitted → completed / failed`；
-  服务端未返回 `operation_id` 时标记为 `unknown`，进入人工复核而不是静默卡住。
+- 异步种子状态机：`submitting → submitted → pending_confirmation → completed`，
+  失败分支为 `failed` / `unknown` / `expired`。
+  - 服务端未返回 `operation_id` 时标记 `unknown`，进入人工复核而不是静默卡住。
+  - `submitting`（进程在写入前崩溃残留）或 `submitted` 但 operation 已失联的条目，
+    超过 24 小时后判定 `expired`，**不会永久 pending**。
+  - `submitting` / `unknown` / `expired` 一律 **不会自动重提交**：早期尝试是否已落地
+    未知，盲目重试可能产生重复记忆。状态为 `manual_review_required`，需人工处理
+    （删除该状态条目才会强制重新 seed）。
 - 并发 provisioning 通过文件锁（`fcntl.flock`）串行化，不会重复副作用。
+- 状态文件在创建时即为 `0600`（不先写宽权限再收窄），状态目录 `0700`。
+  注意：对 `/tmp`、`/var/tmp`、`$HOME`、`/` 这类**共享系统目录**只创建、
+  绝不收紧权限——把共享目录 chmod 成 0700 会把同机其他账户锁在外面。
 
 ---
 
@@ -379,11 +394,19 @@ hindsight-deploy backup-retention --keep 5    # 保留策略（默认只报告�
 | 检查项 | 判定 |
 | --- | --- |
 | docker | daemon 可达、版本 |
-| containers | 所有服务在跑，**且没有 unhealthy** |
+| containers | 必需服务数 / 总数 healthy（`N/M required service(s) healthy`）|
+| `service:<name>` | **逐 Compose 服务**检查：存在性、运行态、健康态、依赖态 |
 | api | `/health` 返回 `status=healthy` |
 | database | API 报告 `database=connected` |
 | version | 运行版本与 feature flags |
 | llm（可选） | 向配置的 provider 发一次**真实 completion** |
+
+服务清单从 Compose 文件（`deploy/compose/{basic,production}/hindsight.yaml`）读取，
+**不再靠模糊匹配容器名**——按名猜会把 API 容器和 `llama` 侧车混在一起。
+带 `profiles:` 的服务（如 `llama`，profile `local-llm`）**默认不算必需**；
+当该 profile 经 `COMPOSE_PROFILES` 启用、或容器已存在时才检查。
+因此未启用 `local-llm` 时 llama 报 `optional (profile local-llm not enabled)`，
+而不是被误判为缺失导致整体失败。
 
 最后一项是重点：容器健康不代表推理链路可用——provider 挂掉时容器依然是 healthy。
 `--check-llm` 会从部署的 `.env` 读取真实 provider 配置并实际调用。
@@ -391,7 +414,8 @@ hindsight-deploy backup-retention --keep 5    # 保留策略（默认只报告�
 其他可观测入口：
 
 - `/metrics`：上游 Prometheus 端点，可直接接 Grafana（上游 `monitoring/grafana/`）。
-  `hindsight-deploy metrics` 提供精简摘要。
+  `hindsight-memory perf --bank <id>` 提供 recall 延迟与 token 消耗摘要，
+  `hindsight-memory baseline` 输出本机硬件与调优基线（4 vCPU / 8 GiB）的对照。
 - `/version`：运行版本与 feature flags。
 - `hindsight-admin`：上游镜像内置管理 CLI（迁移、bank 修复、卡死任务恢复）：
 
@@ -435,14 +459,21 @@ hindsight-deploy validate --target hermes
   ✓ tool_discovery: 49 tools
   ✓ bank_access: 1 banks
   ✓ recall: 49 results from PMem
-  ✓ retain: marker written
+  ✓ retain: skipped (read-only mode — nothing was written)
 ```
 
 > **配置改对 ≠ 客户端真的在用。** 配置文件写对了，客户端可能读的是另一个文件、
 > 密钥被拒、或者根本没重启。所以校验跑的是完整链路，而不是"文件存在吗"。
 
-`--skip-write-test` 可跳过写入探测（会往目标 Bank 写一条带
-`hindsight-deploy-probe` 标签的探针记忆）。
+**默认只读**——不写入任何数据，retain 阶段直接跳过。需要写入探测时加
+`--write-probe`（会往目标 Bank 写一条带 `hindsight-deploy-probe` 标签的探针
+记忆）；探测完成后用 `--cleanup-probes` 回收。
+
+- `--write-probe` — 显式开启写入探测（默认关闭）
+- `--cleanup-probes` — 回收之前写的探针。上游没有按 id 硬删除的接口，因此
+  走 `state: invalidated` 软删除：记忆仍在 Bank 内可供审计与恢复，
+  但不再参与召回与整合
+- `--skip-write-test` — 兼容旧写法，保留为别名；它会关闭 `--write-probe`
 
 ### 老脚本
 
