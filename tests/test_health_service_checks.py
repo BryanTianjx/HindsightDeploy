@@ -113,6 +113,23 @@ def install_docker(monkeypatch, docker):
     return docker
 
 
+def install_api(monkeypatch, api=None):
+    """Route health.py's Hindsight API client to a fake.
+
+    The CLI builds ``HealthMonitor(settings.mode)`` with no client, so the
+    monitor constructs a real ``HindsightClient`` and calls the live API.
+    On a developer machine the local stack answers and the test passes; in
+    CI there is no stack, the connection is refused, and the check fails for
+    a reason that has nothing to do with the behaviour under test.
+
+    Patching the class in the health module makes the CLI tests hermetic:
+    they exercise the CLI's rendering, not the API's reachability.
+    """
+    fake = api if api is not None else FakeApi()
+    monkeypatch.setattr(health_module, "HindsightClient", lambda *a, **k: fake)
+    return fake
+
+
 def monitor(mode="basic", containers=None, api=None, **kwargs):
     """Build a monitor whose compose file is the deployment's own."""
     return HealthMonitor(
@@ -498,6 +515,7 @@ def test_cli_prints_each_service_check(monkeypatch):
     install_docker(monkeypatch, FakeDocker({
         "hindsight": {"id": "cid-app", "state": "running", "health": "healthy"},
     }))
+    install_api(monkeypatch)
     monkeypatch.setattr(cli_module, "settings",
                         type(cli_module.settings)(mode="basic"))
     monkeypatch.setattr(cli_module, "_llm_settings", lambda: {})
@@ -516,6 +534,7 @@ def test_cli_fails_when_a_required_service_is_missing(monkeypatch):
     from hindsight_deploy import cli as cli_module
 
     install_docker(monkeypatch, FakeDocker({}))
+    install_api(monkeypatch)
     monkeypatch.setattr(cli_module, "settings",
                         type(cli_module.settings)(mode="basic"))
     monkeypatch.setattr(cli_module, "_llm_settings", lambda: {})
